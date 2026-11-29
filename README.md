@@ -11,6 +11,17 @@ This branch ports the R1 work to the **R4** hardware revision. Nothing below has
 
 **R4 step 3a (untagged path, no pump, 2026-11-29):** Ookla 95 / 144 / 131 Mbit/s down, 24–35 Mbit/s up, router CPU mostly 20–40% with low softirq during download (downlink offloaded).
 
+**R4 step 3c (pump on, 200 µs, 2026-11-29):** module loads cleanly (`db_tx` inside the 2nd `rtl8168_request_event` ioremap, ~5000 rings/s, no oops). Ookla auto-server 118 / 179 / 132 Mbit/s down. A/B against one server:
+
+| pump | DL Mbit/s | UL Mbit/s | loaded DL latency |
+|---|---|---|---|
+| off | 183.4 | 9.9 | 319 ms |
+| on | 195.1 | 17.8 | 306 ms |
+| off | 155.6 | 20.9 | 269 ms |
+| on | 201.6 | 8.5 | 271 ms |
+
+On R4 the pump is optional: offload already works without it (unlike R1, where it was the fix), and it adds maybe 10–20% on download. Router CPU is not saturated during download, so the remaining limit is outside the CPU (radio/cell or the IPA path). Upload (CPU path) varies 8–35 Mbit/s with or without the pump.
+
 | | R1 | R4 | Change on this branch |
 |---|---|---|---|
 | Kernel | 5.4.265 | 5.4.281 (clang 10) | `aod_dbpump.ko` rebuilt with `kmod/build-r4.sh` against R4's `/proc/config.gz` (`kmod/r4/config-5.4.281`). vermagic `5.4.281 preempt mod_unload ARMv7 p2v8`; all 14 imports exported by R4. |

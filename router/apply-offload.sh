@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
 # Apply (idempotently) the full offload configuration on the AOD311NK:
-#   1. aod_dbpump.ko loaded (inert)        4. RTL8367C port 1: accept-any (0x7AA=0x10) + egress KEEP (0x2E=0x4890)
+#   1. aod_dbpump.ko loaded (inert)        4. RTL8367C LAN ports: accept-any + egress KEEP
 #   2. eth0 joined to bridge0               5. pump enabled
 #   3. bridge port isolation on eth0 + eth0.1999 (stops broadcast reflection)
 # The tagged door (eth0.1999 in bridge0, VLAN 1999) is never touched.
@@ -11,8 +11,8 @@
 # R4 differences (vs R1):
 #   - stock R4 has net.ipv4.ip_forward=0, so LAN clients get no internet at all; it is set to 1 here
 #     (the stock value is saved in /run/offload and restored by revert-offload.sh).
-#   - stock switch reg 0x2E is 0x4c80 on R4 (0x4880 on R1). Registers are read-modify-write so other
-#     bits are kept: 0x2E |= 0x10 (egress KEEP), 0x7AA &= ~0x04 (port 1 accepts untagged).
+#   - the R4 Mac jack is switch port 2 (R1: port 1), and stock PORTn_MISC_CFG is 0x4c80 (R1 0x4880).
+#     Switch registers are read-modify-write, per LAN port (step 4), so other bits are kept.
 #   - $D/NO_PUMP present -> the doorbell pump is neither loaded nor enabled (staged bring-up, step 3a).
 D=/systemrw/offload
 R=/run/offload
@@ -21,6 +21,9 @@ log() { echo "$(date '+%F %T') apply: $*"; }
 master() { m=$(readlink /sys/class/net/$1/master 2>/dev/null); echo "${m##*/}"; }
 reg() { timeout 10 /usr/sbin/switch reg r $1 2>/dev/null | tail -1 | grep -oE "0x[0-9a-f]+$"; }
 hex() { printf "0x%x" "$1"; }
+# switch ports wired to LAN jacks; override with $D/LAN_PORTS (e.g. "2")
+LAN_PORTS=$(cat $D/LAN_PORTS 2>/dev/null); LAN_PORTS=${LAN_PORTS:-1 2}
+swstate() { s="0x7AA=$(reg 1962)"; for p in $LAN_PORTS; do s="$s p$p=$(reg $((0x0e + 0x20 * p)))"; done; echo "$s"; }
 mkdir -p $R
 
 # Guard for hosts that use BOTH doors (e.g. a Mac with vlan0 + en5 on DHCP/link-local): on the untagged
@@ -91,16 +94,22 @@ fi
 
 # 4. switch (BeaconMgr may reset these at boot / on Switch object access). Read-modify-write; the
 #    `switch reg w` tool takes DECIMAL values. A failed read leaves the register alone.
-r=$(reg 1962)
-if [ -n "$r" ] && [ $((r & 0x04)) != 0 ]; then
-  [ -f $R/0x7AA.stock ] || echo $r > $R/0x7AA.stock
-  /usr/sbin/switch reg w 1962 $((r & ~0x04)) >/dev/null 2>&1; log "0x7AA $r -> $(reg 1962)"
-fi
-r=$(reg 46)
-if [ -n "$r" ] && [ $((r & 0x10)) = 0 ]; then
-  [ -f $R/0x2E.stock ] || echo $r > $R/0x2E.stock
-  /usr/sbin/switch reg w 46 $((r | 0x10)) >/dev/null 2>&1; log "0x2E $r -> $(reg 46)"
-fi
+#    RTL8367C, for each LAN port p (R4: port 0 = uplink to the RTL8111, ports 1 and 2 = LAN jacks,
+#    see `switch iso`; R1's single jack was port 1):
+#      0x7AA (accept frame type, 2 bits per port): clear bit 2p -> "accept all" instead of "tagged only"
+#      0x0E + 0x20*p (PORTp_MISC_CFG): set 0x10 -> VLAN egress mode KEEP
+#    Stock values are saved as $R/sw-<decimal reg>.stock before the first change.
+sw_set() {  # $1 reg (decimal)  $2 new value  $3 old value
+  [ -f $R/sw-$1.stock ] || echo $3 > $R/sw-$1.stock
+  /usr/sbin/switch reg w $1 $(($2)) >/dev/null 2>&1; log "$(hex $1) $3 -> $(reg $1)"
+}
+r=$(reg 1962); m=0
+for p in $LAN_PORTS; do m=$((m | (1 << (2 * p)))); done
+[ -n "$r" ] && [ $((r & m)) != 0 ] && sw_set 1962 $((r & ~m)) $r
+for p in $LAN_PORTS; do
+  a=$((0x0e + 0x20 * p)); r=$(reg $a)
+  [ -n "$r" ] && [ $((r & 0x10)) = 0 ] && sw_set $a $((r | 0x10)) $r
+done
 
 # 5. pump on
 if [ $PUMP = 1 ]; then
@@ -110,5 +119,5 @@ else
   PS="pump=off(NO_PUMP)"
 fi
 
-[ -z "$Q" ] && log "state: fwd=$(cat /proc/sys/net/ipv4/ip_forward) eth0=$(master eth0) eth0.1999=$(master eth0.1999) 0x7AA=$(reg 1962) 0x2E=$(reg 46) $PS"
+[ -z "$Q" ] && log "state: fwd=$(cat /proc/sys/net/ipv4/ip_forward) eth0=$(master eth0) eth0.1999=$(master eth0.1999) $(swstate) $PS"
 exit 0

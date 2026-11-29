@@ -9,12 +9,14 @@ This branch ports the R1 work to the **R4** hardware revision. Nothing below has
 
 **R4 baseline (2026-11-29, stock path with forwarding enabled by hand):** 32–34 Mbit/s down (router CPU 92–100% busy, 60–89% softirq), 45 Mbit/s up.
 
+**R4 step 3a (untagged path, no pump, 2026-11-29):** Ookla 95 / 144 / 131 Mbit/s down, 24–35 Mbit/s up, router CPU mostly 20–40% with low softirq during download (downlink offloaded).
+
 | | R1 | R4 | Change on this branch |
 |---|---|---|---|
 | Kernel | 5.4.265 | 5.4.281 (clang 10) | `aod_dbpump.ko` rebuilt with `kmod/build-r4.sh` against R4's `/proc/config.gz` (`kmod/r4/config-5.4.281`). vermagic `5.4.281 preempt mod_unload ARMv7 p2v8`; all 14 imports exported by R4. |
 | `struct module` | 0x240, init 0xf4, exit 0x200 | same (from R4's `r8168_ioss.ko`) | `fix_this_module.sh` unchanged |
 | `net.ipv4.ip_forward` | on | **off**, so LAN clients have no internet | apply sets 1, revert restores the saved stock value |
-| Switch 0x2E stock | 0x4880 | **0x4c80** | read-modify-write (`|= 0x10`, `0x7AA &= ~0x04`); stock values saved in `/run/offload/*.stock` |
+| LAN jack switch port | port 1 (0x7AA bit 2, PORT1_MISC 0x2E) | **port 2** (`switch iso`: port 0 = uplink, 1 and 2 = LAN; Mac on 2). Stock PORTn_MISC 0x4c80 | per-port read-modify-write on all `LAN_PORTS` (default `1 2`, override in `/systemrw/offload/LAN_PORTS`): `0x7AA &= ~(1<<2p)`, `(0x0E+0x20p) \|= 0x10`; stock values saved in `/run/offload/sw-*.stock` |
 | sshd cgroup | `ipacm.service` | `nokia-app.service` (:22 and :2222) | health check also requires `nokia-app`; never restart it |
 | sshd killer | — | `/bin/kill_ssh.sh` `kill -9`s any `/usr/sbin/sshd -p …` | rescue sshd :2227 starts with `-f <config>` |
 | Rescue key | `/configs/ssh/authorized_keys` | missing; `/configs/cert/authorized_key.root` | rescue sshd uses that; :2227 opened in INPUT on `br+` only |

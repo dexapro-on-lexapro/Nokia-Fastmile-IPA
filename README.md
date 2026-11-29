@@ -3,6 +3,25 @@
 This turns on IPA hardware offload for downlink traffic on the Airtel/Nokia **AOD311NK** 5G ODU (Qualcomm SDX65).
 LAN download speed goes from about 40 Mbit/s, with the CPU stuck at 100% softirq, to about 500 Mbit/s.
 
+## R4 branch
+
+This branch ports the R1 work to the **R4** hardware revision. Nothing below has been tested on R4 hardware yet.
+
+**R4 baseline (2026-11-29, stock path with forwarding enabled by hand):** 32–34 Mbit/s down (router CPU 92–100% busy, 60–89% softirq), 45 Mbit/s up.
+
+| | R1 | R4 | Change on this branch |
+|---|---|---|---|
+| Kernel | 5.4.265 | 5.4.281 (clang 10) | `aod_dbpump.ko` rebuilt with `kmod/build-r4.sh` against R4's `/proc/config.gz` (`kmod/r4/config-5.4.281`). vermagic `5.4.281 preempt mod_unload ARMv7 p2v8`; all 14 imports exported by R4. |
+| `struct module` | 0x240, init 0xf4, exit 0x200 | same (from R4's `r8168_ioss.ko`) | `fix_this_module.sh` unchanged |
+| `net.ipv4.ip_forward` | on | **off**, so LAN clients have no internet | apply sets 1, revert restores the saved stock value |
+| Switch 0x2E stock | 0x4880 | **0x4c80** | read-modify-write (`|= 0x10`, `0x7AA &= ~0x04`); stock values saved in `/run/offload/*.stock` |
+| sshd cgroup | `ipacm.service` | `nokia-app.service` (:22 and :2222) | health check also requires `nokia-app`; never restart it |
+| sshd killer | — | `/bin/kill_ssh.sh` `kill -9`s any `/usr/sbin/sshd -p …` | rescue sshd :2227 starts with `-f <config>` |
+| Rescue key | `/configs/ssh/authorized_keys` | missing; `/configs/cert/authorized_key.root` | rescue sshd uses that; :2227 opened in INPUT on `br+` only |
+| SSH firewall | only from .182 | :22/:2222 open to the LAN (`br+`) | — |
+| Boot hook | `/systemrw/pwn.sh` | `/configs/.pssh_boot.sh` (via `common_function.sh`) | launch line goes there |
+| NIC | r8168, MSI-X off | r8168 `8.051.02-b22_q0-RSS`, IOSS maps RX/TX events, `eth0-0` MSI firing | the pump may be unnecessary: `touch /systemrw/offload/NO_PUMP` to test without it |
+
 ## Why the speed was capped
 
 - The stock LAN uses tagged VLAN 1999, so all traffic goes through the single Cortex-A7 CPU.
@@ -25,7 +44,7 @@ LAN download speed goes from about 40 Mbit/s, with the CPU stuck at 100% softirq
 | `router/bounce.sh` | Reverts and re-applies offload so IPACM picks up a new client. |
 | `router/load_dbpump.sh`, `aod_dbpump.ko` | Load the doorbell module, taking its addresses from `/proc/kallsyms`. |
 | `router/start-rescue-sshd.sh` | Spare sshd on :2227 in its own systemd unit. |
-| `kmod/` | Module source. Build against vanilla 5.4.265, then run `fix_this_module.sh` (the device's `struct module` is 0x240 bytes). |
+| `kmod/` | Module source. R4: `kmod/build-r4.sh <linux-5.4.281.tar.xz>` (Docker). R1: build against vanilla 5.4.265, then run `fix_this_module.sh` (the device's `struct module` is 0x240 bytes). |
 | `mac/router-mode.sh` | Moves the Mac between `tagged` and `untagged` and triggers the bounce. |
 
 ## Install (on the router)
@@ -33,7 +52,7 @@ LAN download speed goes from about 40 Mbit/s, with the CPU stuck at 100% softirq
 ```sh
 mkdir -p /systemrw/offload && cp router/* /systemrw/offload/
 touch /systemrw/offload/ENABLED
-# add to /systemrw/pwn.sh:
+# R4: add to /configs/.pssh_boot.sh, after its sshd :2222 is started (R1: /systemrw/pwn.sh):
 [ -f /systemrw/offload/ENABLED ] && timeout 10 systemd-run --no-block --unit=offload-boot /bin/sh /systemrw/offload/offload-boot.sh >/dev/null 2>&1
 ```
 
@@ -51,8 +70,8 @@ IPACM only offloads a client that connects to the untagged port after a bounce.
 
 ## Cautions
 
-- The router only accepts SSH from `192.168.0.182`. Keep the Mac on that address.
-- Never restart `ipacm.service`, because sshd on :22 runs inside its cgroup. Use :2227 for risky changes.
+- R1: the router only accepts SSH from `192.168.0.182`. Keep the Mac on that address.
+- R1: never restart `ipacm.service`, because sshd on :22 runs inside its cgroup. R4: the same applies to `nokia-app.service`. Use :2227 for risky changes.
 - Upload still goes through the CPU, and loaded latency is about 330 ms (bufferbloat).
 
 ## Result

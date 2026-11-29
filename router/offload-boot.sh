@@ -1,17 +1,19 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
-# AOD311NK offload orchestrator. Started once per boot by ONE guarded line in /systemrw/pwn.sh:
+# AOD311NK (R4) offload orchestrator. Started once per boot by ONE guarded line in /configs/.pssh_boot.sh
+# (the R4 boot hook, run via /configs/nonpersistant/common_function.sh), after its sshd :2222 is up:
 #   [ -f /systemrw/offload/ENABLED ] && timeout 10 systemd-run --no-block --unit=offload-boot /bin/sh /systemrw/offload/offload-boot.sh >/dev/null 2>&1
-# Runs as its own systemd unit (outside ipacm.service's cgroup).
+# Runs as its own systemd unit (outside nokia-app.service's cgroup, which holds sshd :22 and :2222).
 #
 # SSH safety:
 #  - starts the rescue sshd (:2227, own unit) FIRST;
-#  - waits for the stock topology AND sshd :22 before touching anything, then a further delay;
+#  - waits for the stock topology AND sshd (:22 or :2222) before touching anything, then a further delay;
 #  - boot counter is incremented BEFORE the module is loaded; >2 consecutive unhealthy boots -> ENABLED is
 #    renamed and nothing more is applied (a crash loop therefore stops after at most 3 boots);
-#  - the counter resets after 10 healthy minutes (ipacm active, sshd :22 listening, pump loaded);
+#  - the counter resets after 10 healthy minutes (ipacm + nokia-app active, sshd listening, pump loaded
+#    unless $D/NO_PUMP);
 #  - the tagged door (VLAN 1999) is never removed.
-# Turn off at runtime: rm /systemrw/offload/ENABLED  (watcher reverts within about 60 s).
+# Turn off at runtime: rm /systemrw/offload/ENABLED  (watcher reverts within about 20 s).
 # Override delay for a rehearsal: OFFLOAD_DELAY=5 (environment).
 D=/systemrw/offload
 LOG=$D/offload-boot.log
@@ -19,18 +21,20 @@ LOG=$D/offload-boot.log
 exec >> $LOG 2>&1
 log() { echo "$(date '+%F %T') boot: $*"; }
 master() { m=$(readlink /sys/class/net/$1/master 2>/dev/null); echo "${m##*/}"; }
+ssh_up() { netstat -tln 2>/dev/null | grep -qE ":(22|2222) "; }
+pump_ok() { [ -f $D/NO_PUMP ] || grep -q "^aod_dbpump " /proc/modules; }
 
 log "start pid $$ uptime $(cut -d' ' -f1 /proc/uptime)s"
 sh $D/start-rescue-sshd.sh 2>&1 | tail -1
 
-# wait (max 5 min) for the vendor stack: stock topology + pwn.sh's sshd :22
+# wait (max 5 min) for the vendor stack: stock topology + an sshd (nokia-app :22 or .pssh_boot :2222)
 i=0
 while [ $i -lt 60 ]; do
   [ "$(master eth0.1999)" = bridge0 ] && [ -n "$(master eth0)" ] \
-    && netstat -tln 2>/dev/null | grep -q ":22 " && break
+    && ssh_up && break
   i=$((i + 1)); sleep 5
 done
-[ $i -lt 60 ] || { log "stock topology / sshd :22 never appeared; not applying"; exit 0; }
+[ $i -lt 60 ] || { log "stock topology / sshd never appeared; not applying"; exit 0; }
 sleep ${OFFLOAD_DELAY:-120}
 [ -f $D/ENABLED ] || { log "ENABLED absent; exit"; exit 0; }
 
@@ -77,12 +81,13 @@ while [ -f $D/ENABLED ]; do
   up=$(cut -d. -f1 /proc/uptime)
   ok=1
   systemctl is-active -q ipacm || ok=0
-  netstat -tln 2>/dev/null | grep -q ":22 " || ok=0
-  grep -q "^aod_dbpump " /proc/modules || ok=0
+  systemctl is-active -q nokia-app || ok=0
+  ssh_up || ok=0
+  pump_ok || ok=0
   if [ $ok = 1 ] && [ "$up" -ge 600 ] && [ "$(cat $D/bootcount 2>/dev/null)" != 0 ]; then
     echo 0 > $D/bootcount; sync; log "healthy for 10 min: bootcount reset"
   fi
-  [ $ok = 1 ] || log "health check failed (ipacm=$(systemctl is-active ipacm) ssh22=$(netstat -tln | grep -c ':22 ') pump=$(grep -c '^aod_dbpump ' /proc/modules))"
+  [ $ok = 1 ] || log "health check failed (ipacm=$(systemctl is-active ipacm) nokia-app=$(systemctl is-active nokia-app) ssh=$(netstat -tln | grep -cE ':(22|2222) ') pump=$(grep -c '^aod_dbpump ' /proc/modules) no_pump=$([ -f $D/NO_PUMP ] && echo 1 || echo 0))"
   sh $D/apply-offload.sh quiet
 done
 log "ENABLED removed -> revert"

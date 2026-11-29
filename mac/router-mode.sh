@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
 # Switch this Mac's wired link to the AOD311NK between:
-#   untagged : (tagged -> router bounce.sh -> untagged) offload path. en5 ("USB 10/100/1000 LAN") static 192.168.0.182/24 (the router firewall allows SSH only from .182), VLAN off,
+#   untagged : (tagged -> router bounce.sh -> untagged) offload path. en5 ("USB 10/100/1000 LAN") static 192.168.0.182/24 (R1 allowed SSH only from .182; R4 allows the LAN, the address is kept fixed anyway), VLAN off,
 #              USB LAN moved to the top of the service order (internet via the router, not Wi-Fi).
 #   tagged   : management path (VLAN 1999, works with offload ON or OFF). vlan0 static 192.168.0.182/16,
 #              en5 IPv4 off, Wi-Fi back on top (no internet via the router while offload is on).
@@ -27,7 +27,9 @@ to_tagged() {
   $N -setmanual "$VLAN" 192.168.0.182 255.255.0.0 192.168.0.1
   for i in $(seq 1 15); do /sbin/ifconfig vlan0 2>/dev/null | grep -q "inet 192.168.0.182" && /sbin/ping -c1 -t1 192.168.0.1 >/dev/null 2>&1 && break; sleep 1; done
 }
-KEY=${KEY:-$HOME/.ssh/aod311nk_offload_ed25519}
+# R4: the key in /configs/cert/authorized_key.root (used by the :2227 rescue sshd). Root-run scripts cannot
+# read ~/Documents (TCC), so keep the key under ~/.ssh.
+KEY=${KEY:-$HOME/.ssh/nokia_r4}
 router() { /usr/bin/ssh -i $KEY -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 -p 2227 root@192.168.0.1 "$@"; }
 
 case "$1" in

@@ -5,13 +5,23 @@
 #   2. eth0 joined to bridge0               5. pump enabled
 #   3. bridge port isolation on eth0 + eth0.1999 (stops broadcast reflection)
 # The tagged door (eth0.1999 in bridge0, VLAN 1999) is never touched.
-# Safe to run repeatedly (the watcher calls it every 60 s); logs only what it changes.
+# Safe to run repeatedly (the watcher calls it every 20 s); logs only what it changes.
 #   usage: apply-offload.sh [quiet]
+#
+# R4 differences (vs R1):
+#   - stock R4 has net.ipv4.ip_forward=0, so LAN clients get no internet at all; it is set to 1 here
+#     (the stock value is saved in /run/offload and restored by revert-offload.sh).
+#   - stock switch reg 0x2E is 0x4c80 on R4 (0x4880 on R1). Registers are read-modify-write so other
+#     bits are kept: 0x2E |= 0x10 (egress KEEP), 0x7AA &= ~0x04 (port 1 accepts untagged).
+#   - $D/NO_PUMP present -> the doorbell pump is neither loaded nor enabled (staged bring-up, step 3a).
 D=/systemrw/offload
+R=/run/offload
 Q=${1:-}
 log() { echo "$(date '+%F %T') apply: $*"; }
 master() { m=$(readlink /sys/class/net/$1/master 2>/dev/null); echo "${m##*/}"; }
 reg() { timeout 10 /usr/sbin/switch reg r $1 2>/dev/null | tail -1 | grep -oE "0x[0-9a-f]+$"; }
+hex() { printf "0x%x" "$1"; }
+mkdir -p $R
 
 # Guard for hosts that use BOTH doors (e.g. a Mac with vlan0 + en5 on DHCP/link-local): on the untagged
 # port accept only ARP/IPv4 from the LAN subnet; drop everything else in nat PREROUTING, i.e. BEFORE the
@@ -39,8 +49,15 @@ for d in eth0 eth0.1999 bridge0; do
 done
 [ "$(master eth0.1999)" = bridge0 ] || { log "ABORT: tagged door eth0.1999 not in bridge0"; exit 1; }
 
+# 0. IPv4 forwarding (R4 ships with it off). Remember the stock value once per boot.
+[ -f $R/ip_forward.stock ] || cat /proc/sys/net/ipv4/ip_forward > $R/ip_forward.stock
+if [ "$(cat /proc/sys/net/ipv4/ip_forward)" != 1 ]; then
+  echo 1 > /proc/sys/net/ipv4/ip_forward && log "ip_forward 0 -> 1"
+fi
+
 # 1. pump module (inert until step 5)
-if ! grep -q "^aod_dbpump " /proc/modules; then
+PUMP=1; [ -f $D/NO_PUMP ] && PUMP=0
+if [ $PUMP = 1 ] && ! grep -q "^aod_dbpump " /proc/modules; then
   sh $D/load_dbpump.sh $D/aod_dbpump.ko 200 >/dev/null 2>&1 || { log "ABORT: pump load failed"; exit 1; }
   log "pump loaded: $(dmesg | grep 'aod_dbpump: db_tx' | tail -1 | sed 's/^\[[^]]*\] //')"
 fi
@@ -72,12 +89,26 @@ if [ "$(bridge -d link show dev eth0 2>/dev/null | grep -o 'isolated on')" != "i
   bridge link set dev eth0 isolated on && log "isolated eth0"
 fi
 
-# 4. switch (BeaconMgr may reset these at boot / on Switch object access)
-r=$(reg 1962); [ "$r" = "0x10" ] || { /usr/sbin/switch reg w 1962 16 >/dev/null 2>&1; log "0x7AA $r -> $(reg 1962)"; }
-r=$(reg 46);   [ "$r" = "0x4890" ] || { /usr/sbin/switch reg w 46 18576 >/dev/null 2>&1; log "0x2E $r -> $(reg 46)"; }
+# 4. switch (BeaconMgr may reset these at boot / on Switch object access). Read-modify-write; the
+#    `switch reg w` tool takes DECIMAL values. A failed read leaves the register alone.
+r=$(reg 1962)
+if [ -n "$r" ] && [ $((r & 0x04)) != 0 ]; then
+  [ -f $R/0x7AA.stock ] || echo $r > $R/0x7AA.stock
+  /usr/sbin/switch reg w 1962 $((r & ~0x04)) >/dev/null 2>&1; log "0x7AA $r -> $(reg 1962)"
+fi
+r=$(reg 46)
+if [ -n "$r" ] && [ $((r & 0x10)) = 0 ]; then
+  [ -f $R/0x2E.stock ] || echo $r > $R/0x2E.stock
+  /usr/sbin/switch reg w 46 $((r | 0x10)) >/dev/null 2>&1; log "0x2E $r -> $(reg 46)"
+fi
 
 # 5. pump on
-[ "$(cat $P/enable 2>/dev/null)" = "Y" ] || { echo Y > $P/enable && log "pump enabled (period $(cat $P/period_us) us)"; }
+if [ $PUMP = 1 ]; then
+  [ "$(cat $P/enable 2>/dev/null)" = "Y" ] || { echo Y > $P/enable && log "pump enabled (period $(cat $P/period_us) us)"; }
+  PS="pump=$(cat $P/enable) rings=$(cat $P/rings)"
+else
+  PS="pump=off(NO_PUMP)"
+fi
 
-[ -z "$Q" ] && log "state: eth0=$(master eth0) eth0.1999=$(master eth0.1999) 0x7AA=$(reg 1962) 0x2E=$(reg 46) pump=$(cat $P/enable) rings=$(cat $P/rings)"
+[ -z "$Q" ] && log "state: fwd=$(cat /proc/sys/net/ipv4/ip_forward) eth0=$(master eth0) eth0.1999=$(master eth0.1999) 0x7AA=$(reg 1962) 0x2E=$(reg 46) $PS"
 exit 0

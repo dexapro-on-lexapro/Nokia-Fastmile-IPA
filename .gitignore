@@ -2,3 +2,4 @@
 *.o
 *.mod.c
 .*.cmd
+kmod/r4/*.ko

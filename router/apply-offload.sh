@@ -25,6 +25,8 @@ hex() { printf "0x%x" "$1"; }
 LAN_PORTS=$(cat $D/LAN_PORTS 2>/dev/null); LAN_PORTS=${LAN_PORTS:-1 2}
 swstate() { s="0x7AA=$(reg 1962)"; for p in $LAN_PORTS; do s="$s p$p=$(reg $((0x0e + 0x20 * p)))"; done; echo "$s"; }
 mkdir -p $R
+# apply/revert never run concurrently (watcher vs bounce.sh); revert-offload.sh takes the same lock
+exec 9> $R/lock; flock -w 60 9 || { log "ABORT: lock busy"; exit 1; }
 
 # Guard for hosts that use BOTH doors (e.g. a Mac with vlan0 + en5 on DHCP/link-local): on the untagged
 # port accept only ARP/IPv4 from the LAN subnet; drop everything else in nat PREROUTING, i.e. BEFORE the
@@ -66,13 +68,25 @@ if [ $PUMP = 1 ] && ! grep -q "^aod_dbpump " /proc/modules; then
 fi
 P=/sys/module/aod_dbpump/parameters
 
-# 1a. NAT return path: the vendor firewall can insert "! -i bridge+ -o bridge0 -j DROP" above the
-#     "rmnet_data0 -> bridge0 ACCEPT" rule (seen after boot), which drops all WAN->LAN replies on the CPU
-#     path (e.g. TCP handshakes before IPA has a NAT entry). Accept only replies, at the top.
-if ! iptables -w -C FORWARD -i rmnet_data0 -o bridge0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \
-   || [ "$(iptables -w -S FORWARD | sed -n 2p)" != "-A FORWARD -i rmnet_data0 -o bridge0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" ]; then
-  iptables -w -D FORWARD -i rmnet_data0 -o bridge0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null
-  iptables -w -I FORWARD 1 -i rmnet_data0 -o bridge0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT && log "NAT reply rule at FORWARD top"
+# 1a. Routed LAN path, owned by this script. Stock R4 is an L2 EoGRE bridge and never routes the LAN;
+#     its vendor firewall state differs per boot: some boots have "FORWARD -i bridge0 -j DROP" near the
+#     top, some have no MASQUERADE for rmnet_data0 at all. Either way LAN connections never reach
+#     ESTABLISHED, IPACM gets no usable conntrack event, and nothing is offloaded. So keep, at the top:
+#       FORWARD 1: LAN -> WAN accept          FORWARD 2: WAN -> LAN replies accept
+#       nat POSTROUTING 1: LAN -> WAN MASQUERADE
+#     (re-asserted by the watcher every 20 s; removed by revert-offload.sh)
+LAN_NET=192.168.0.0/24
+FWD_OUT="-s $LAN_NET -i bridge0 -o rmnet_data0 -j ACCEPT"
+FWD_RET="-i rmnet_data0 -o bridge0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+NAT_OUT="-s $LAN_NET -o rmnet_data0 -j MASQUERADE --random"
+if [ "$(iptables -w -S FORWARD | sed -n 2,3p | tr '\n' '|')" != "-A FORWARD $FWD_OUT|-A FORWARD $FWD_RET|" ]; then
+  while iptables -w -D FORWARD $FWD_OUT 2>/dev/null; do :; done
+  while iptables -w -D FORWARD $FWD_RET 2>/dev/null; do :; done
+  iptables -w -I FORWARD 1 $FWD_RET && iptables -w -I FORWARD 1 $FWD_OUT && log "LAN<->WAN forward rules at FORWARD top"
+fi
+if [ "$(iptables -w -t nat -S POSTROUTING | sed -n 2p)" != "-A POSTROUTING $NAT_OUT" ]; then
+  while iptables -w -t nat -D POSTROUTING $NAT_OUT 2>/dev/null; do :; done
+  iptables -w -t nat -I POSTROUTING 1 $NAT_OUT && log "LAN MASQUERADE at nat POSTROUTING top"
 fi
 
 # 1b. untagged-port guard (must exist before eth0 joins bridge0)

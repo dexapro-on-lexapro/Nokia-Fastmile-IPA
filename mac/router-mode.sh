@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
 # Switch this Mac's wired link to the AOD311NK between:
-#   untagged : (tagged -> router bounce.sh -> untagged) offload path. en5 ("USB 10/100/1000 LAN") static 192.168.0.182/24 (R1 allowed SSH only from .182; R4 allows the LAN, the address is kept fixed anyway), VLAN off,
+#   untagged : (tagged -> check offload enabled [BOUNCE=1: + bounce.sh] -> untagged) offload path. en5 ("USB 10/100/1000 LAN") static 192.168.0.182/24 (R1 allowed SSH only from .182; R4 allows the LAN, the address is kept fixed anyway), VLAN off,
 #              USB LAN moved to the top of the service order (internet via the router, not Wi-Fi).
 #   tagged   : management path (VLAN 1999, works with offload ON or OFF). vlan0 static 192.168.0.182/16,
 #              en5 IPv4 off, Wi-Fi back on top (no internet via the router while offload is on).
@@ -34,11 +34,12 @@ router() { /usr/bin/ssh -i $KEY -o IdentitiesOnly=yes -o BatchMode=yes -o Strict
 
 case "$1" in
 untagged)
-  # IPACM only offloads a client that ARRIVES on the untagged port after a revert+re-apply, so:
-  # tagged -> router bounce (if offload is enabled) -> untagged.
+  # R1 needed a bounce (revert + re-apply) after the client arrived. On R4 the cause was the vendor
+  # firewall (now owned by apply-offload.sh), so no bounce is needed; BOUNCE=1 still does one.
   to_tagged
   if router 'test -f /systemrw/offload/ENABLED' 2>/dev/null; then
-    echo "router: $(router 'sh /systemrw/offload/bounce.sh' 2>&1 | tail -1)"
+    if [ "${BOUNCE:-0}" = 1 ]; then echo "router: $(router 'sh /systemrw/offload/bounce.sh' 2>&1 | tail -1)"
+    else echo "router: offload enabled"; fi
   else
     echo "router: offload not enabled (or unreachable) - untagged path will NOT work; staying tagged"; exit 1
   fi

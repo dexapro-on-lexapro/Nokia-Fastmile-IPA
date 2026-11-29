@@ -68,7 +68,7 @@ bounce_new_macs() {
     done
   done
   [ $new = 1 ] || return 0
-  [ -f $D/BOUNCE_NEW ] || { log "new untagged client $nm (auto-bounce off; router-mode.sh does tagged->bounce->untagged)"; return 0; }
+  [ -f $D/BOUNCE_NEW ] || { log "new untagged client $nm (auto-bounce off; not needed on R4)"; return 0; }
   log "bounce: new untagged client $nm -> revert + re-apply so IPACM offloads it"
   sh $D/revert-offload.sh; sleep 5
   sh $D/apply-offload.sh || { log "re-apply failed -> revert"; sh $D/revert-offload.sh; exit 0; }

@@ -5,7 +5,20 @@ LAN download speed goes from about 40 Mbit/s, with the CPU stuck at 100% softirq
 
 ## R4 branch
 
-This branch ports the R1 work to the **R4** hardware revision. Nothing below has been tested on R4 hardware yet.
+This branch ports the R1 work to the **R4** hardware revision.
+
+**Status (2026-11-29): working and persistent on R4.** Three reboots in a row came up offloaded with no manual step and no bounce: 4-stream download 197 / 133 Mbit/s (and 149–203 in other runs) with **0 MB** of the download passing through the router kernel (`rmnet_data0` rx counter), SSH :22/:2222/:2227 up, no oops. Upload still goes through the CPU.
+
+**Root cause of the earlier post-reboot failures** (and probably R1's "client must arrive after a bounce"): stock R4 is an L2 **EoGRE bridge** (`mobileap_cfg.xml` `EoGREConfig`, `ipa_config.txt` `eogre_tunnel:pppoe`) and never routes the LAN. Its vendor firewall differs from boot to boot: some boots have `FORWARD -i bridge0 -j DROP` near the top, some have no `MASQUERADE` on `rmnet_data0`. LAN connections then never reach ESTABLISHED, IPACM's conntrack listener never sees a usable SNAT flow, it adds no NAT entry (`Private IP: 192.168.0.182`), and traffic either fails or stays on the CPU. `apply-offload.sh` now owns these rules (FORWARD LAN→WAN + replies, nat LAN MASQUERADE, all at the top, re-asserted every 20 s).
+
+Debugging notes: IPACM logs to `/run/data/ipa/ipacm_log.txt`, a 2 MB **ring buffer** (about 4–5 minutes; read it right after the event and order it by timestamp). Offload check: compare bytes a LAN client received with `/sys/class/net/rmnet_data0/statistics/rx_bytes`; offloaded traffic does not show up there.
+
+### R4 daily use
+
+- Router: nothing to do after a reboot; `offload-boot.sh` applies about 2 minutes after boot. Off: `rm /systemrw/offload/ENABLED` (reverts within 20 s).
+- Mac: `router-mode.sh untagged` (internet via the ODU, Wi-Fi second) or `tagged` (management only, Wi-Fi first). No bounce is needed any more (`BOUNCE=1` still does one). During the ~2 minutes after a router reboot, before the offload applies, the untagged path has no connectivity.
+
+### R4 measurements
 
 **R4 baseline (2026-11-29, stock path with forwarding enabled by hand):** 32–34 Mbit/s down (router CPU 92–100% busy, 60–89% softirq), 45 Mbit/s up.
 
@@ -33,6 +46,7 @@ On R4 the pump is optional: offload already works without it (unlike R1, where i
 | Rescue key | `/configs/ssh/authorized_keys` | missing; `/configs/cert/authorized_key.root` | rescue sshd uses that; :2227 opened in INPUT on `br+` only |
 | SSH firewall | only from .182 | :22/:2222 open to the LAN (`br+`) | — |
 | Boot hook | `/systemrw/pwn.sh` | `/configs/.pssh_boot.sh` (via `common_function.sh`) | launch line goes there |
+| Vendor firewall | — | EoGRE bridge mode; per boot `FORWARD -i bridge0 -j DROP` and/or no `MASQUERADE` | apply owns FORWARD LAN↔WAN + nat MASQUERADE at the top; apply/revert serialised with `flock` |
 | NIC | r8168, MSI-X off | r8168 `8.051.02-b22_q0-RSS`, IOSS maps RX/TX events, `eth0-0` MSI firing | the pump may be unnecessary: `touch /systemrw/offload/NO_PUMP` to test without it |
 
 ## Why the speed was capped

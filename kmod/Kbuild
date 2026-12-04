@@ -1,1 +1,2 @@
 obj-m += aod_dbpump.o
+obj-m += aod_ipaseq.o

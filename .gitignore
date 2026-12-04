@@ -3,3 +3,5 @@
 *.mod.c
 .*.cmd
 kmod/r4/*.ko
+kmod/.cache/
+backups/

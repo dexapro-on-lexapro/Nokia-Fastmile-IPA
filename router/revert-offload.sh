@@ -14,6 +14,8 @@ D=/systemrw/offload
 LAN_PORTS=$(cat $D/LAN_PORTS 2>/dev/null); LAN_PORTS=${LAN_PORTS:-1 2}
 mkdir -p $R; exec 9> $R/lock; flock -w 60 9 || { log "ABORT: lock busy"; exit 1; }
 [ -d /sys/module/aod_dbpump ] && echo N > /sys/module/aod_dbpump/parameters/enable
+# uplink first: rmmod restores ep 8's stock (EoGRE) sequencer, i.e. uplink goes back to the CPU path
+grep -q "^aod_ipaseq " /proc/modules && rmmod aod_ipaseq
 
 # switch: restore every register apply-offload.sh saved; without saved values, flip the bits back
 if ls $R/sw-*.stock >/dev/null 2>&1; then
@@ -38,9 +40,12 @@ ip link set eth0 up; ip link set eth0.1999 up
 grep -q "^aod_dbpump " /proc/modules && rmmod aod_dbpump
 while ebtables -t nat -D PREROUTING -i eth0 -j OFFLOAD_UNTAG 2>/dev/null; do :; done
 ebtables -t nat -F OFFLOAD_UNTAG 2>/dev/null; ebtables -t nat -X OFFLOAD_UNTAG 2>/dev/null
-while iptables -w -D FORWARD -i rmnet_data0 -o bridge0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
-while iptables -w -D FORWARD -s 192.168.0.0/24 -i bridge0 -o rmnet_data0 -j ACCEPT 2>/dev/null; do :; done
-while iptables -w -t nat -D POSTROUTING -s 192.168.0.0/24 -o rmnet_data0 -j MASQUERADE --random 2>/dev/null; do :; done
+for W in $(cat $R/wan 2>/dev/null) rmnet_data0; do
+  while iptables -w -D FORWARD -i $W -o bridge0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do :; done
+  while iptables -w -D FORWARD -s 192.168.0.0/24 -i bridge0 -o $W -j ACCEPT 2>/dev/null; do :; done
+  while iptables -w -t nat -D POSTROUTING -s 192.168.0.0/24 -o $W -j MASQUERADE --random 2>/dev/null; do :; done
+done
+rm -f $R/wan
 F=0; [ -f $R/ip_forward.stock ] && F=$(cat $R/ip_forward.stock)
 echo $F > /proc/sys/net/ipv4/ip_forward
 rm -f $R/sw-*.stock $R/ip_forward.stock

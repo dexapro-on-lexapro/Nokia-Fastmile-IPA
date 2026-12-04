@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
-# Build aod_dbpump.ko for the AOD311NK R4 (Linux 5.4.281) in a throwaway Docker container.
+# Build aod_dbpump.ko and aod_ipaseq.ko for the AOD311NK R4 (Linux 5.4.281) in a throwaway Docker container.
 #   usage: kmod/build-r4.sh /path/to/linux-5.4.281.tar.xz     (verify it against kernel.org sha256sums first)
-# Output: kmod/r4/aod_dbpump.ko  (copy it to router/aod_dbpump.ko to ship it)
+# Output: kmod/r4/{aod_dbpump,aod_ipaseq}.ko  (copy them to router/ to ship them)
 #
 # - kernel config: kmod/r4/config-5.4.281 (= /proc/config.gz of the R4 unit). The device kernel is built
 #   with clang 10; a GCC cross build is fine for this module (no MODVERSIONS, signature not enforced).
@@ -28,9 +28,12 @@ docker run --rm -v "$HERE":/kmod -v "$TAR":/src/linux.tar.xz:ro debian:bookworm 
   make olddefconfig >/dev/null
   make -s modules_prepare
   echo "kernelrelease: $(make -s kernelrelease)"
-  mkdir /w && cp /kmod/aod_dbpump.c /kmod/Kbuild /kmod/fix_this_module.sh /w/
-  make -s M=/w modules
-  KBUILD_TREE=/k sh /w/fix_this_module.sh /w aod_dbpump
-  cp /w/aod_dbpump.ko /kmod/r4/aod_dbpump.ko
+  mkdir /w && cp /kmod/aod_dbpump.c /kmod/aod_ipaseq.c /kmod/Kbuild /kmod/fix_this_module.sh /w/
+  # aod_ipaseq uses ipa3_{inc,dec}_client_* (exported by the built-in IPA driver, not in vanilla)
+  KBUILD_MODPOST_WARN=1 make -s M=/w modules
+  for m in aod_dbpump aod_ipaseq; do
+    KBUILD_TREE=/k sh /w/fix_this_module.sh /w $m
+    cp /w/$m.ko /kmod/r4/$m.ko
+  done
 '
-ls -l "$HERE/r4/aod_dbpump.ko"
+ls -l "$HERE/r4/aod_dbpump.ko" "$HERE/r4/aod_ipaseq.ko"

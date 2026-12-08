@@ -72,7 +72,7 @@ On R4 the pump is optional: offload already works without it (unlike R1, where i
 | `router/load_dbpump.sh`, `aod_dbpump.ko` | Load the doorbell module, taking its addresses from `/proc/kallsyms`. |
 | `router/start-rescue-sshd.sh` | Spare sshd on :2227 in its own systemd unit. |
 | `kmod/` | Module source. R4: `kmod/build-r4.sh <linux-5.4.281.tar.xz>` (Docker). R1: build against vanilla 5.4.265, then run `fix_this_module.sh` (the device's `struct module` is 0x240 bytes). |
-| `mac/router-mode.sh` | Moves the Mac between `tagged` and `untagged` and triggers the bounce. |
+| `mac/router-mode.sh` | Moves the Mac/PC between `tagged` and `untagged` and triggers the bounce. |
 | `package/` | **The installer** (`install.sh`, `push.sh`) and the runtime script `offload.sh` (daemon, status, on/off, relearn). Replaces everything above in `router/` and `mac/`. |
 
 ## Install
@@ -115,7 +115,7 @@ After editing anything in `package/`, regenerate the checksums:
 
 ## Cautions
 
-- R1: the router only accepts SSH from `192.168.0.182`. Keep the Mac on that address.
+- R1 (old scripts): the router only accepts SSH from `192.168.0.182`. Keep the Mac/PC on that address. (Artifact of my own device. Change scripts accordingly to reflect your own IP address.)
 - R1: never restart `ipacm.service`, because sshd on :22 runs inside its cgroup. R4: the same applies to `nokia-app.service`. Use :2227 for risky changes.
 - Upload still goes through the CPU, and loaded latency is about 330 ms (bufferbloat).
 

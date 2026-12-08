@@ -73,27 +73,45 @@ On R4 the pump is optional: offload already works without it (unlike R1, where i
 | `router/start-rescue-sshd.sh` | Spare sshd on :2227 in its own systemd unit. |
 | `kmod/` | Module source. R4: `kmod/build-r4.sh <linux-5.4.281.tar.xz>` (Docker). R1: build against vanilla 5.4.265, then run `fix_this_module.sh` (the device's `struct module` is 0x240 bytes). |
 | `mac/router-mode.sh` | Moves the Mac between `tagged` and `untagged` and triggers the bounce. |
+| `package/` | **The installer** (`install.sh`, `push.sh`) and the runtime script `offload.sh` (daemon, status, on/off, relearn). Replaces everything above in `router/` and `mac/`. |
 
-## Install (on the router)
+## Install
 
-```sh
-mkdir -p /systemrw/offload && cp router/* /systemrw/offload/
-touch /systemrw/offload/ENABLED
-# R4: add to /configs/.pssh_boot.sh, after its sshd :2222 is started (R1: /systemrw/pwn.sh):
-[ -f /systemrw/offload/ENABLED ] && timeout 10 systemd-run --no-block --unit=offload-boot /bin/sh /systemrw/offload/offload-boot.sh >/dev/null 2>&1
-```
+`package/` installs the offload for both R1 and R4 with one command. It replaces the scripts in
+`router/` and `mac/`, which are kept for reference only. Why the old scripts needed cable
+replugging and stopped working after some hours is explained in
+[docs/BUGS-AND-FIXES.md](docs/BUGS-AND-FIXES.md).
 
-To turn it off: `rm /systemrw/offload/ENABLED` (it reverts within about 20 s).
+You need root SSH access to the ODU. This repo does not cover how to get it.
 
-## Daily use (on the Mac)
-
-After every router reboot, run:
+From a Mac or Linux computer connected to the ODU:
 
 ```sh
-osascript -e 'do shell script "/bin/sh mac/router-mode.sh untagged" with administrator privileges'
+sh package/push.sh root@192.168.0.1                       # add SSH_OPTS="-p 2222" for another port
 ```
 
-IPACM only offloads a client that connects to the untagged port after a bounce.
+Or by hand. On Windows, copy the folder with WinSCP in SCP mode, then:
+
+```sh
+scp -O -r package root@192.168.0.1:/tmp/aod311nk-offload
+ssh root@192.168.0.1 sh /tmp/aod311nk-offload/install.sh
+```
+
+The installer checks the firmware (R1 kernel 5.4.265 / R4 5.4.281), picks the matching pump
+module and adds one line to the boot hook (`/configs/.pssh_boot.sh` or `/systemrw/pwn.sh`; use
+`--hook FILE` for another one). It upgrades an install of the older scripts in place. Then plug
+your computer or router into the ODU LAN port with plain Ethernet and DHCP: no VLAN, no fixed
+IP, no replugging.
+
+```sh
+sh /systemrw/offload/offload.sh status       # per-client offload state, routing, pump, log
+sh /systemrw/offload/offload.sh off | on
+sh /systemrw/offload/offload.sh relearn      # what used to need a cable replug (the daemon does it itself)
+sh /tmp/aod311nk-offload/install.sh uninstall
+```
+
+After editing anything in `package/`, regenerate the checksums:
+`cd package && find . -type f ! -name SHA256SUMS | sed 's#^./##' | sort | xargs shasum -a 256 > SHA256SUMS`
 
 ## Cautions
 

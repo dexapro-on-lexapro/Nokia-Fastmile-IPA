@@ -1,4 +1,4 @@
-# Why the old scripts misbehaved, and what `package/` does instead
+# Why the old scripts misbehaved, and what `install.sh` does instead
 
 Users reported three problems with the published scripts (`main`: `router/apply-offload.sh`, `offload-boot.sh`, `bounce.sh`, `mac/router-mode.sh`):
 
@@ -13,7 +13,7 @@ Below, each cause is tagged by how solid the evidence is:
 
 ## 1. Doesn't work at all on some units
 
-| # | Cause | Evidence | Fix in `package/` |
+| # | Cause | Evidence | Fix in `install.sh` |
 |---|---|---|---|
 | 1.1 | `main` ships one `aod_dbpump.ko`, built for kernel **5.4.265** (R1). R4 firmware runs 5.4.281 (R3: kernel unknown), so `insmod` fails there. `apply-offload.sh` then aborts, `offload-boot.sh` reverts, and the only trace is one line in a log file. | proven: vermagic of both modules | Modules for both kernels ship in `modules/<kernel>/`. The installer picks the one whose vermagic matches `uname -r` and refuses unknown kernels with a clear message. |
 | 1.2 | **IPv4 forwarding off.** Some units boot with `net.ipv4.ip_forward=0`, and the vendor stack turns off `bridge0` forwarding on its own after boot (`EHOSTUNREACH` for LAN clients). `main` never sets either. | proven: remote R1 unit (2026-12-07); R4 (2026-12-05) | `apply` enforces global, `bridge0` and WAN forwarding on every pass (every 20 s). |
@@ -69,7 +69,7 @@ There's no link change, and other clients aren't affected. The daemon does this:
 - The pump is still a 5 kHz kernel thread (`PLAN.md` phase 3).
 - A **source**/**inferred** cause becomes **proven** only after a device test. The IPACM route check in particular depends on the `ip4_rt` dump format, which was confirmed on R4 only. On R1, if the dump can't be read, the daemon falls back to the byte counter.
 
-## Device test checklist for `package/` (not yet run)
+## Device test checklist for `install.sh` (not yet run)
 
 1. Fresh install on R1 and on R4 over SSH on the tagged port. Then a client on the untagged port with DHCP: `status` shows `offloaded` within about 30 s, with no replug.
 2. Upgrade over the old `main` (R1) and `r4` scripts, with the SSH session running through the untagged port. The session must survive.
@@ -78,4 +78,4 @@ There's no link change, and other clients aren't affected. The daemon does this:
 5. `iptables -D FORWARD 1` and `echo 0 > /proc/sys/net/ipv4/conf/bridge0/forwarding`. Both are repaired within 20 s.
 6. Three power cuts within 2 minutes of boot. The guard must not trip.
 7. A 24-hour soak with a periodic download. Look for `heal:` lines and kernel-log growth from the `ip4_rt` dumps.
-8. `install.sh uninstall` through the untagged port. The session drops, the revert still completes (`/tmp/aod311nk-offload/offload.log`), and the hook line is gone.
+8. Uninstall (`... | ssh root@192.168.0.1 sh -s uninstall`) through the untagged port. The session drops, the revert still completes (`/tmp/aod311nk-offload/offload.log`), and the `ExecStartPost` line is gone from `/systemrw/data/ipacm.service`.

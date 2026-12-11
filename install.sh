@@ -7,7 +7,7 @@
 #   ssh root@192.168.0.1 sh -s -- uninstall < install.sh
 #
 # On firmware with the stock ipacm.service bind mount, ExecStartPost starts the offload daemon.
-# R3 can also start from an existing administrator-configured startup script.
+# R3 and R4 can also start from the stock AIC startup extension.
 #
 # The whole script is one function call, so the shell reads all of it before it runs anything
 # (needed when it arrives through a pipe).
@@ -18,8 +18,11 @@ D=/systemrw/offload
 UNITFILE=/systemrw/data/ipacm.service
 LIVEUNIT=/lib/systemd/system/ipacm.service
 PERSIST="ExecStartPost=-+/bin/sh $D/offload.sh boot"
-R3_STARTUP=/systemrw/common_function.sh
-R3_STARTUP_LINK=/configs/nonpersistant/common_function.sh
+AIC_DIR=/configs/nonpersistant
+AIC_ENTRY=$AIC_DIR/common_function.sh
+AIC_ADMIN=/systemrw/common_function.sh
+AIC_MANAGED=$D/aic-startup.sh
+AIC_STARTUP_LINE='if [ -r /systemrw/offload/offload.sh ] && [ -f /systemrw/offload/ENABLED ] && [ ! -d /run/offload/aic-boot ]; then /bin/sh /systemrw/offload/offload.sh aic-boot </dev/null >/dev/null 2>&1 & fi'
 R3_STARTUP_LINE='if [ -r /systemrw/offload/offload.sh ] && [ -f /systemrw/offload/ENABLED ] && [ ! -d /run/offload/r3-boot ]; then /bin/sh /systemrw/offload/offload.sh r3-boot </dev/null >/dev/null 2>&1 & fi'
 LEGACY_HOOKS="/configs/.pssh_boot.sh /systemrw/pwn.sh"
 LEGACY_RE="aod311nk-offload|offload-boot\.sh|^# offload \(aod_dbpump\)|^# AOD311NK IPA offload"
@@ -67,25 +70,86 @@ persist_on() {
   rewrite $UNITFILE $UNITFILE.aodtmp
 }
 
-r3_startup_available() {
-  [ -f "$R3_STARTUP" ] && [ ! -L "$R3_STARTUP" ] && [ -x "$R3_STARTUP_LINK" ] \
-    && [ "$R3_STARTUP" -ef "$R3_STARTUP_LINK" ] || return 1
-  case "$(stat -c '%u:%a' "$R3_STARTUP")" in 0:700|0:750|0:755) ;; *) return 1 ;; esac
-  sh -n "$R3_STARTUP"
+root_directory() {
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  case "$(stat -c '%u:%g:%a' "$1")" in 0:0:700|0:0:750|0:0:755|0:0:770|0:0:775) return 0 ;; esac
+  return 1
 }
 
-edit_r3_startup() (
-  stage=$(mktemp "$R3_STARTUP.aod.XXXXXX") || exit 1
+aic_parents_ok() {
+  root_directory /configs && root_directory /systemrw || return 1
+  if [ -e "$AIC_DIR" ] || [ -L "$AIC_DIR" ]; then root_directory "$AIC_DIR"; fi
+}
+
+aic_admin_file() {
+  aic_parents_ok || return 1
+  file=$AIC_ENTRY
+  if [ -L "$AIC_ENTRY" ]; then
+    [ "$AIC_ENTRY" -ef "$AIC_ADMIN" ] || return 1
+    file=$AIC_ADMIN
+  fi
+  [ -f "$file" ] && [ ! -L "$file" ] && [ -x "$AIC_ENTRY" ] || return 1
+  case "$(stat -c '%u:%g:%a' "$file")" in 0:0:700|0:0:750|0:0:755) ;; *) return 1 ;; esac
+  sh -n "$file" && printf '%s\n' "$file"
+}
+
+aic_managed_link() {
+  [ -L "$AIC_ENTRY" ] && [ "$(readlink "$AIC_ENTRY")" = "$AIC_MANAGED" ]
+}
+
+aic_startup_script() {
+  printf '%s\n' '#!/bin/sh' '. /bin/common_function.sh' "$AIC_STARTUP_LINE"
+}
+
+aic_can_provision() {
+  aic_parents_ok && [ -x /bin/common_function.sh ] || return 1
+  # Confirm this firmware sources the configuration slot before registering it.
+  grep -qF ". $AIC_ENTRY" /bin/alarm_action.sh /bin/dump_info.sh 2>/dev/null || return 1
+  if [ -e "$AIC_ENTRY" ] || [ -L "$AIC_ENTRY" ]; then aic_managed_link || return 1; fi
+  if [ -e "$D" ] || [ -L "$D" ]; then root_directory "$D" || return 1; fi
+  if [ -e "$AIC_MANAGED" ] || [ -L "$AIC_MANAGED" ]; then
+    [ -f "$AIC_MANAGED" ] && [ ! -L "$AIC_MANAGED" ] || return 1
+    case "$(stat -c '%u:%g:%a' "$AIC_MANAGED")" in
+      0:0:600|0:0:640|0:0:644|0:0:700|0:0:750|0:0:755) ;;
+      *) return 1 ;;
+    esac
+    aic_startup_script | cmp -s - "$AIC_MANAGED"
+  fi
+}
+
+provision_aic_startup() (
+  aic_can_provision || exit 1
+  if [ ! -f "$AIC_MANAGED" ]; then
+    stage=$(mktemp "$D/.aic-startup.XXXXXX") || exit 1
+    trap 'rm -f "$stage"' EXIT
+    trap 'exit 1' HUP INT TERM
+    aic_startup_script > "$stage" && chmod 755 "$stage" && sh -n "$stage" \
+      && mv "$stage" "$AIC_MANAGED" || exit 1
+  fi
+  [ -x "$AIC_MANAGED" ] || chmod 755 "$AIC_MANAGED" || exit 1
+  [ -d "$AIC_DIR" ] || mkdir -m 750 "$AIC_DIR" || exit 1
+  aic_managed_link || ln -sT "$AIC_MANAGED" "$AIC_ENTRY" || exit 1
+  [ -x "$AIC_ENTRY" ]
+)
+
+aic_has_startup_command() {
+  grep -qxF -e "$AIC_STARTUP_LINE" -e "$R3_STARTUP_LINE" "$1"
+}
+
+edit_aic_startup() (
+  file=$1
+  stage=$(mktemp "$file.aod.XXXXXX") || exit 1
   trap 'rm -f "$stage"' EXIT
   trap 'exit 1' HUP INT TERM
-  cp -p "$R3_STARTUP" "$stage" || exit 1
-  if [ "$1" = add ]; then
+  cp -p "$file" "$stage" || exit 1
+  if [ "$2" = add ]; then
     [ -z "$(tail -c 1 "$stage")" ] || printf '\n' >> "$stage" || exit 1
-    printf '%s\n' "$R3_STARTUP_LINE" >> "$stage" || exit 1
+    printf '%s\n' "$AIC_STARTUP_LINE" >> "$stage" || exit 1
   else
-    awk -v line="$R3_STARTUP_LINE" '$0 != line' "$R3_STARTUP" > "$stage" || exit 1
+    awk -v line="$AIC_STARTUP_LINE" -v legacy="$R3_STARTUP_LINE" \
+      '$0 != line && $0 != legacy' "$file" > "$stage" || exit 1
   fi
-  sh -n "$stage" && mv -f "$stage" "$R3_STARTUP"
+  sh -n "$stage" && mv -f "$stage" "$file"
 )
 
 # remove launcher lines that older versions put into custom boot scripts
@@ -112,8 +176,10 @@ uninstall() {
   echo "Uninstalling aod311nk-offload"
   stop_old
   persist_off
-  if r3_startup_available && grep -qxF "$R3_STARTUP_LINE" "$R3_STARTUP"; then
-    edit_r3_startup remove || die "could not remove the R3 startup command"
+  if aic_parents_ok && aic_managed_link; then
+    rm "$AIC_ENTRY"
+  elif startup=$(aic_admin_file) && aic_has_startup_command "$startup"; then
+    edit_aic_startup "$startup" remove || die "could not remove the AIC startup command"
   fi
   legacy_off
   # revert last, from a detached unit: this SSH session may run over the offloaded port
@@ -168,19 +234,20 @@ done
 for i in eth0 eth0.1999 bridge0; do [ -d /sys/class/net/$i ] || die "interface $i missing; is this an AOD311NK?"; done
 systemctl is-active -q ipacm || die "ipacm.service is not running; offload needs it"
 awk '$3 == "db_tx" {f = 1} END {exit !f}' /proc/kallsyms 2>/dev/null || die "r8168 db_tx symbol not found; unsupported firmware"
+if [ "$CHECK" = 0 ]; then installer_lock; fi
 BOOT_HOOK=manual
-if awk -v m="$LIVEUNIT" '$2 == m {f = 1} END {exit !f}' /proc/mounts; then
-  [ "$UNITFILE" -ef "$LIVEUNIT" ] && grep -q '^ExecStart=/usr/bin/ipacm' "$UNITFILE" \
-    || die "unexpected stock IPACM service mount on $LIVEUNIT"
-  [ -w "$UNITFILE" ] || die "$UNITFILE is not writable"
+if [ "$UNITFILE" -ef "$LIVEUNIT" ] && [ -w "$UNITFILE" ] \
+    && grep -q '^ExecStart=/usr/bin/ipacm' "$UNITFILE" \
+    && awk -v m="$LIVEUNIT" '$2 == m {f = 1} END {exit !f}' /proc/mounts; then
   BOOT_HOOK=ipacm
-elif [ "$PROFILE" != r3 ]; then
-  die "the stock persistent ipacm.service ($UNITFILE bound on $LIVEUNIT) is missing"
-elif r3_startup_available; then
-  BOOT_HOOK=r3
+elif [ "$PROFILE" = r1 ]; then
+  die "a writable stock ipacm.service bind mount ($UNITFILE on $LIVEUNIT) is required on R1"
+elif startup=$(aic_admin_file); then
+  BOOT_HOOK=aic-admin
+elif aic_can_provision; then
+  BOOT_HOOK=aic-managed
 fi
 
-if [ "$CHECK" = 0 ]; then installer_lock; fi
 # on an upgrade, earlier choices carry over unless an option overrides them
 prev() { sed -n "s/^$1=\"*\([^\"]*\)\"*$/\1/p" $D/offload.conf 2>/dev/null || true; }
 [ -z "$PORTS" ] && PORTS=$(prev LAN_PORTS)
@@ -198,11 +265,6 @@ case "$PUMP:$RESCUE" in [01]:[01]) ;; *) die "invalid saved pump or rescue SSH s
 for u in $UNITS; do systemctl is-active -q $u || UNITS=$(echo " $UNITS " | sed "s/ $u / /"); done
 [ "$PUMP" = 1 ] || [ "$PROFILE" = r4 ] || die "--no-pump is only supported on R4"
 
-# SSH ports: the daemon changes nothing until one of these is listening. Include the one in use now.
-SSH_PORTS="22 2222 2223 2226"
-cur=$(echo "$SSH_CONNECTION" | awk '{print $4}')
-[ -n "$cur" ] && ! echo " $SSH_PORTS " | grep -q " $cur " && SSH_PORTS="$SSH_PORTS $cur"
-
 avail=$(df -k /systemrw 2>/dev/null | awk 'NR == 2 {print $4}')
 [ -z "$avail" ] || [ "$avail" -gt 1024 ] || die "less than 1 MB free on /systemrw"
 
@@ -210,8 +272,9 @@ say "firmware:   $PROFILE (kernel $KV)"
 say "LAN ports:  $PORTS    pump: $([ "$PUMP" = 1 ] && echo on || echo off)    health units: $UNITS"
 case "$BOOT_HOOK" in
   ipacm) say "startup:    automatic via the stock IPACM service" ;;
-  r3) say "startup:    automatic via the existing R3 startup script" ;;
-  manual) say "startup:    manual after reboot" ;;
+  aic-admin) say "startup:    automatic via the existing AIC startup script" ;;
+  aic-managed) say "startup:    automatic via an installer-managed AIC startup script" ;;
+  manual) say "startup:    manual after reboot (stock startup entry unavailable or already in use)" ;;
 esac
 
 if [ "$CHECK" = 1 ]; then
@@ -261,7 +324,6 @@ BOOT_DELAY=45
 HEAL=1
 HEAL_MBPS=5
 HEALTH_UNITS="$(echo $UNITS)"
-SSH_PORTS="$SSH_PORTS"
 RESCUE_SSHD=$RESCUE
 EOF
 mv $D/offload.conf.new $D/offload.conf
@@ -270,11 +332,14 @@ rm -f $D/DISABLED_BY_GUARD $D/LAN_PORTS $D/NO_PUMP
 if [ "$BOOT_HOOK" = ipacm ]; then
   persist_on
   say "starts at boot from $UNITFILE"
-elif [ "$BOOT_HOOK" = r3 ]; then
-  if ! grep -qxF "$R3_STARTUP_LINE" "$R3_STARTUP"; then
-    edit_r3_startup add || die "could not add the R3 startup command"
+elif [ "$BOOT_HOOK" = aic-admin ]; then
+  if ! aic_has_startup_command "$startup"; then
+    edit_aic_startup "$startup" add || die "could not add the AIC startup command"
   fi
-  say "starts at boot from the existing R3 startup script"
+  say "starts at boot from the existing AIC startup script"
+elif [ "$BOOT_HOOK" = aic-managed ]; then
+  provision_aic_startup || die "could not configure the AIC startup entry"
+  say "starts at boot from the installer-managed AIC startup script"
 elif [ "$START" = 1 ]; then
   say "after reboot, start with: sh $D/offload.sh boot"
 fi
@@ -330,7 +395,6 @@ HEAL=1
 HEAL_MBPS=5
 HEALTH_UNITS=ipacm    # systemd units that must stay active (R3/R4: "ipacm nokia-app")
 RESCUE_SSHD=0         # 1 = extra key-only sshd on :2227 in its own unit
-SSH_PORTS="22 2222 2223 2226"  # wait for an SSH listener before applying offload
 [ -f $D/offload.conf ] && . $D/offload.conf
 [ -n "$OFFLOAD_DELAY" ] && BOOT_DELAY=$OFFLOAD_DELAY
 
@@ -350,7 +414,6 @@ rotate_log() {
 master() { m=$(readlink /sys/class/net/$1/master 2>/dev/null); echo "${m##*/}"; }
 reg() { timeout 10 /usr/sbin/switch reg r $1 2>/dev/null | tail -1 | grep -oE "0x[0-9a-f]+$"; }
 hex() { printf "0x%x" "$1"; }
-ssh_up() { netstat -tln 2>/dev/null | grep -qE ":($(echo $SSH_PORTS | tr ' ' '|')) "; }
 uptime_s() { cut -d. -f1 /proc/uptime; }
 locked() {  # run "$@" in this shell while holding the apply/revert lock (keeps CHANGED visible)
   local rc
@@ -540,7 +603,7 @@ apply() {
   done
 
   # 7. pump on
-  [ "$PROFILE" != r3 ] || enable_forwarding "$w"
+  enable_forwarding "$w"
   if [ $PUMP = 1 ] && [ "$(cat $P/enable 2>/dev/null)" != Y ]; then
     echo Y > $P/enable && log "pump on (${PUMP_PERIOD_US} us)"
   fi
@@ -614,8 +677,9 @@ bounce() {  # last resort: full revert + apply, the old manual fix
 health_ok() {
   local u
   for u in $HEALTH_UNITS; do systemctl is-active -q $u || return 1; done
-  ssh_up || return 1
-  [ $PUMP = 0 ] || grep -q "^aod_dbpump " /proc/modules
+  [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] && \
+    [ "$(cat /proc/sys/net/ipv4/conf/$LAN_IF/forwarding 2>/dev/null)" = 1 ] || return 1
+  [ "$PUMP" = 0 ] || [ "$(cat "$P/enable" 2>/dev/null)" = Y ]
 }
 
 rescue_sshd() {
@@ -645,25 +709,21 @@ daemon() {
   log "daemon start (pid $$, uptime $(uptime_s)s, profile $PROFILE, kernel $(uname -r))"
   rescue_sshd
 
-  # Wait (max 5 min) for the vendor stack: stock LAN topology and an sshd, then settle.
+  # Wait for the tagged management path and IPACM, then give the vendor stack time to settle.
   i=0
-  until [ "$(master eth0.1999)" = $LAN_IF ] && [ -n "$(master eth0)" ] && ssh_up; do
-    i=$((i + 1)); [ $i -le 60 ] || { log "vendor LAN or sshd never came up; not applying"; return 0; }
+  until [ "$(master eth0.1999)" = "$LAN_IF" ] && [ -n "$(master eth0)" ] && systemctl is-active -q ipacm; do
+    i=$((i + 1)); [ $i -le 60 ] || { log "vendor LAN or IPACM never came up; not applying"; return 0; }
     sleep 5
   done
-  if [ "$PROFILE" = r3 ]; then
-    # The vendor can reset bridge forwarding during boot. Reassert it while the stock LAN settles.
-    settle_until=$(( $(uptime_s) + BOOT_DELAY ))
-    while [ -f "$D/ENABLED" ]; do
-      locked enable_forwarding "$(wan_if)"
-      remaining=$((settle_until - $(uptime_s)))
-      [ "$remaining" -gt 0 ] || break
-      [ "$remaining" -le 5 ] || remaining=5
-      sleep "$remaining"
-    done
-  else
-    sleep "$BOOT_DELAY"
-  fi
+  # The stock services can reset forwarding while they initialize.
+  settle_until=$(( $(uptime_s) + BOOT_DELAY ))
+  while [ -f "$D/ENABLED" ]; do
+    locked enable_forwarding "$(wan_if)"
+    remaining=$((settle_until - $(uptime_s)))
+    [ "$remaining" -gt 0 ] || break
+    [ "$remaining" -le 5 ] || remaining=5
+    sleep "$remaining"
+  done
   [ -f $D/ENABLED ] || { log "disabled; exit"; return 0; }
 
   # Boot-loop guard. Counted only now, right before the first risky step, and cleared after 3 healthy
@@ -681,7 +741,7 @@ daemon() {
   tick=0; heal_prev=; heal_hot=0; heal_last=0; heal_tries=0; quiet_logged=0
   while [ -f $D/ENABLED ]; do
     sleep 5; tick=$((tick + 1)); now=$(uptime_s)
-    [ "$PROFILE" != r3 ] || locked enable_forwarding "$(wan_if)"
+    locked enable_forwarding "$(wan_if)"
 
     # New client (or a known MAC with a new IP) on the untagged port -> relearn it once, then check
     # 20 s later that IPACM really routes it; if not, fall back to one bounce for that client.
@@ -789,13 +849,14 @@ status() {
 
 case "$1" in
   daemon)  daemon ;;
-  r3-boot)
-    [ "$PROFILE" = r3 ] && [ -f "$D/ENABLED" ] || exit 0
+  aic-boot|r3-boot)
+    case "$PROFILE" in r3|r4) ;; *) exit 0 ;; esac
+    [ -f "$D/ENABLED" ] || exit 0
     exec 8> /run/aod311nk-offload-install.lock
     flock -n 8 || exit 0
-    mkdir "$R/r3-boot" 2>/dev/null || exit 0
+    mkdir "$R/$1" 2>/dev/null || exit 0
     if ! sh "$D/offload.sh" boot; then
-      rmdir "$R/r3-boot"
+      rmdir "$R/$1"
       exit 1
     fi ;;
   boot)
@@ -805,7 +866,7 @@ case "$1" in
     timeout 10 systemd-run --no-block --unit=$UNIT ${OFFLOAD_DELAY:+--setenv=OFFLOAD_DELAY=$OFFLOAD_DELAY} /bin/sh $D/offload.sh daemon > /dev/null 2>&1 ;;
   on)
     rm -f $D/DISABLED_BY_GUARD; echo 0 > $D/bootcount; touch $D/ENABLED; sync
-    OFFLOAD_DELAY=${OFFLOAD_DELAY:-5} sh $D/offload.sh boot
+    OFFLOAD_DELAY=${OFFLOAD_DELAY:-5} sh $D/offload.sh boot || exit 1
     echo "enabled; applying in about $((${OFFLOAD_DELAY:-5} + 5)) s. Check with: sh $D/offload.sh status" ;;
   off)
     rm -f $D/ENABLED; sync
@@ -6045,7 +6106,7 @@ AAAAAAAAAABQXAEA5QEAAAAAAAAAAAAAAQAAAAAAAAA=
 AOD_PAYLOAD_EOF
 }
 
-SUM_OFFLOAD=37649a0aef8ddc0325133065a00b357db291bf0f94f66205b3078e94218257f2
+SUM_OFFLOAD=7cebfaf2f6e62ec484fd0d114a1f7bbde82fe1dbb3b359b88a4ff283651fa883
 SUM_265=6f5eaddca9e2307ccfb763a32f76e531c9ddab6a513fff901408c25d6cbcc9f5
 SUM_268=74e957a373f1cb9d5b14bc555b2a30f1d389dffe7f5cbffbe7fabe9ae4645cee
 SUM_281=046221d72dda3f78007d9951cc442a5ca83e3b78679a903ecbd64c76a600d5c9

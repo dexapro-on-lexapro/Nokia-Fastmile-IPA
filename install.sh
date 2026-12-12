@@ -1,13 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
-# IPA download offload for the Airtel/Nokia AOD311NK (R1, R3 and R4). Self-contained installer.
+# IPA download offload for the Airtel/Nokia AOD311NK (R1, R3, R4 and R7). Self-contained installer.
 #
 #   ssh root@192.168.0.1 sh -s -- --check < install.sh
 #   ssh root@192.168.0.1 sh -s < install.sh
 #   ssh root@192.168.0.1 sh -s -- uninstall < install.sh
 #
 # On firmware with the stock ipacm.service bind mount, ExecStartPost starts the offload daemon.
-# R3 and R4 can also start from the stock AIC startup extension.
+# R3, R4 and R7 can also start from the stock AIC startup extension.
 #
 # The whole script is one function call, so the shell reads all of it before it runs anything
 # (needed when it arrives through a pipe).
@@ -175,6 +175,9 @@ uninstall() {
   [ -f $D/offload.sh ] || die "not installed"
   echo "Uninstalling aod311nk-offload"
   stop_old
+  if [ -f "$D/eogre-enabled.stock" ] || [ -f /run/offload/eogre-ifindex.stock ]; then
+    sh "$D/offload.sh" eogre-restore || die "could not restore the carrier EoGRE setting; retry uninstall"
+  fi
   persist_off
   if aic_parents_ok && aic_managed_link; then
     rm "$AIC_ENTRY"
@@ -219,21 +222,21 @@ echo "aod311nk-offload installer"
 # ---------- checks (read-only) ----------
 [ "$(id -u)" = 0 ] || die "run as root"
 KV=$(uname -r)
+DEF_PUMP=1
 case "$KV" in
   5.4.265) PROFILE=r1; DEF_PORTS="1";   UNITS="ipacm"; KO_SUM=$SUM_265 ;;
   5.4.268) PROFILE=r3; DEF_PORTS="1 2"; UNITS="ipacm nokia-app"; KO_SUM=$SUM_268 ;;
   5.4.281) PROFILE=r4; DEF_PORTS="1 2"; UNITS="ipacm nokia-app"; KO_SUM=$SUM_281 ;;
-  *) die "kernel $KV is not a known AOD311NK firmware (R1 5.4.265, R3 5.4.268, R4 5.4.281)" ;;
+  5.4.289) PROFILE=r7; DEF_PORTS="1 2"; UNITS="ipacm nokia-app"; DEF_PUMP=0 ;;
+  *) die "kernel $KV is not a known AOD311NK firmware (R1 5.4.265, R3 5.4.268, R4 5.4.281, R7 5.4.289)" ;;
 esac
 
-for c in ip bridge ebtables iptables flock systemd-run systemctl timeout netstat awk sha256sum insmod cmp mktemp; do
+for c in ip bridge ebtables iptables flock systemd-run systemctl timeout netstat awk sha256sum cmp mktemp; do
   command -v $c > /dev/null 2>&1 || die "'$c' not found on this router"
 done
-[ "$(echo QUJD | b64d 2>/dev/null)" = ABC ] || die "no base64 decoder on this router"
 [ -x /usr/sbin/switch ] || die "/usr/sbin/switch (RTL8367C tool) not found; is this an AOD311NK?"
 for i in eth0 eth0.1999 bridge0; do [ -d /sys/class/net/$i ] || die "interface $i missing; is this an AOD311NK?"; done
 systemctl is-active -q ipacm || die "ipacm.service is not running; offload needs it"
-awk '$3 == "db_tx" {f = 1} END {exit !f}' /proc/kallsyms 2>/dev/null || die "r8168 db_tx symbol not found; unsupported firmware"
 if [ "$CHECK" = 0 ]; then installer_lock; fi
 BOOT_HOOK=manual
 if [ "$UNITFILE" -ef "$LIVEUNIT" ] && [ -w "$UNITFILE" ] \
@@ -252,10 +255,10 @@ fi
 prev() { sed -n "s/^$1=\"*\([^\"]*\)\"*$/\1/p" $D/offload.conf 2>/dev/null || true; }
 [ -z "$PORTS" ] && PORTS=$(prev LAN_PORTS)
 [ -z "$PORTS" ] && [ -s $D/LAN_PORTS ] && PORTS=$(cat $D/LAN_PORTS)
-[ -z "$PUMP" ] && PUMP=$(prev PUMP)
+[ -z "$PUMP" ] && [ "$PROFILE" != r7 ] && PUMP=$(prev PUMP)
 [ -z "$PUMP" ] && [ -f $D/NO_PUMP ] && PUMP=0
 [ -z "$RESCUE" ] && RESCUE=$(prev RESCUE_SSHD)
-PORTS=${PORTS:-$DEF_PORTS}; PUMP=${PUMP:-1}; RESCUE=${RESCUE:-0}
+PORTS=${PORTS:-$DEF_PORTS}; PUMP=${PUMP:-$DEF_PUMP}; RESCUE=${RESCUE:-0}
 case "$PORTS" in *[!1-7\ ]*) die "LAN ports must be a space-separated list of numbers from 1 to 7" ;; esac
 set -- $PORTS
 [ $# -gt 0 ] || die "at least one LAN port is required"
@@ -263,13 +266,30 @@ for p do case "$p" in [1-7]) ;; *) die "invalid LAN port $p" ;; esac; done
 PORTS="$*"
 case "$PUMP:$RESCUE" in [01]:[01]) ;; *) die "invalid saved pump or rescue SSH setting" ;; esac
 for u in $UNITS; do systemctl is-active -q $u || UNITS=$(echo " $UNITS " | sed "s/ $u / /"); done
-[ "$PUMP" = 1 ] || [ "$PROFILE" = r4 ] || die "--no-pump is only supported on R4"
+case "$PROFILE:$PUMP" in
+  r7:1) die "R7 supports offload without the pump; use --no-pump" ;;
+  r1:0|r3:0) die "--no-pump is supported on R4 and R7" ;;
+esac
+if [ "$PUMP" = 1 ]; then
+  command -v insmod >/dev/null 2>&1 || die "'insmod' not found on this router"
+  [ "$(echo QUJD | b64d 2>/dev/null)" = ABC ] || die "no base64 decoder on this router"
+  awk '$3 == "db_tx" {f = 1} END {exit !f}' /proc/kallsyms 2>/dev/null || die "r8168 db_tx symbol not found; pump unsupported"
+fi
+if [ "$PROFILE" = r7 ]; then
+  set -- 1962
+  for port in $PORTS; do set -- "$@" "$((0x0e + 0x20 * port))"; done
+  for address do
+    timeout 10 /usr/sbin/switch reg r "$address" 2>/dev/null | tail -1 | grep -qE '0x[0-9a-f]+$' \
+      || die "switch register $address could not be read on R7"
+  done
+fi
 
 avail=$(df -k /systemrw 2>/dev/null | awk 'NR == 2 {print $4}')
 [ -z "$avail" ] || [ "$avail" -gt 1024 ] || die "less than 1 MB free on /systemrw"
 
 say "firmware:   $PROFILE (kernel $KV)"
 say "LAN ports:  $PORTS    pump: $([ "$PUMP" = 1 ] && echo on || echo off)    health units: $UNITS"
+say "EoGRE:      carrier tunnel disabled before offload starts"
 case "$BOOT_HOOK" in
   ipacm) say "startup:    automatic via the stock IPACM service" ;;
   aic-admin) say "startup:    automatic via the existing AIC startup script" ;;
@@ -348,7 +368,7 @@ sync
 
 if [ $START = 1 ]; then
   sh $D/offload.sh on < /dev/null > /dev/null
-  say "started; offload is applied in about 10 s"
+  say "startup requested; offload applies after the carrier tunnel is down"
 fi
 cat <<EOF
 
@@ -363,7 +383,7 @@ EOF
 payload_offload() { cat <<'AOD_PAYLOAD_EOF'
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
-# aod311nk-offload: IPA hardware download offload for the Airtel/Nokia AOD311NK (R1, R3 and R4).
+# aod311nk-offload: IPA hardware download offload for the Airtel/Nokia AOD311NK (R1, R3, R4 and R7).
 # Installed to /systemrw/offload by install.sh. One script does all of the runtime work:
 #
 #   offload.sh status            what is on, each LAN client's offload state, recent log
@@ -381,11 +401,13 @@ LOG=$D/offload.log
 UNIT=aod-offload
 DBG=/sys/kernel/debug/ipa
 P=/sys/module/aod_dbpump/parameters
+EOGRE_CONFIG=InternetGatewayDevice.X_ALU-COM_GRE
+EOGRE_ENABLE=$EOGRE_CONFIG.Tunnel.1.Enable
 
 # Defaults; install.sh writes the per-device values to offload.conf.
-PROFILE=r4            # r1 | r3 | r4
-LAN_PORTS="1 2"       # RTL8367C LAN ports (R1: 1, R3/R4: 1 2)
-PUMP=1                # load aod_dbpump.ko (optional on R4)
+PROFILE=r4            # r1 | r3 | r4 | r7
+LAN_PORTS="1 2"       # RTL8367C LAN ports (R1: 1, R3/R4/R7: 1 2)
+PUMP=1                # load aod_dbpump.ko (optional on R4; off on R7)
 PUMP_PERIOD_US=200
 LAN_IF=bridge0
 LAN_NET=              # empty = the connected subnet of $LAN_IF
@@ -393,7 +415,7 @@ WAN_IF=               # empty = the interface of the IPv4 default route
 BOOT_DELAY=45         # seconds to wait after the vendor stack is up
 HEAL=1
 HEAL_MBPS=5
-HEALTH_UNITS=ipacm    # systemd units that must stay active (R3/R4: "ipacm nokia-app")
+HEALTH_UNITS=ipacm    # systemd units that must stay active
 RESCUE_SSHD=0         # 1 = extra key-only sshd on :2227 in its own unit
 [ -f $D/offload.conf ] && . $D/offload.conf
 [ -n "$OFFLOAD_DELAY" ] && BOOT_DELAY=$OFFLOAD_DELAY
@@ -458,6 +480,79 @@ ipacm_routes() {
   out=$(dmesg | awk -v m="$mark" 'index($0, m) {on = 1; next} on' | grep -oE "dst_addr:[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" | cut -d: -f2 | sort -u)
   [ -n "$out" ] || return 1
   echo "$out"
+}
+
+# Disable the vendor's carrier profile through cfgmgr. Some releases recreate its tap
+# on WAN reconnect, so also keep that tap down while it is a member of br_gre.
+eogre_value() {
+  local value
+  value=$(timeout 5 cfgcli -g "$1" 2>/dev/null) || return 1
+  printf '%s\n' "$value" | awk -F= '
+    { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $NF) }
+    $NF ~ /^(true|false|[0-9]+)$/ { print $NF; exit }'
+}
+
+eogre_config() {
+  local enabled
+  enabled=$(eogre_value "$EOGRE_ENABLE")
+  case "$enabled" in
+    true|false) echo "$enabled" ;;
+    *) [ "$(eogre_value "$EOGRE_CONFIG.TunnelNumberOfEntries")" = 0 ] && echo absent ;;
+  esac
+}
+
+eogre_tap() {
+  [ "$(master gretap2)" = br_gre ] || return 1
+  ip -d -o link show dev gretap2 2>/dev/null | grep -qE '[[:space:]](ip6)?gretap[[:space:]]' || return 1
+  cat /sys/class/net/gretap2/ifindex 2>/dev/null
+}
+
+eogre_tap_up() {
+  local flags
+  flags=$(cat /sys/class/net/gretap2/flags 2>/dev/null) || return 1
+  [ "$((flags & 1))" = 1 ]
+}
+
+disable_eogre() {
+  local tap profile
+  profile=$(eogre_config) || { log "EoGRE: could not read carrier profile"; return 1; }
+  if [ "$profile" = true ]; then
+    if [ ! -f "$D/eogre-enabled.stock" ]; then
+      touch "$D/eogre-enabled.stock" && sync || { log "EoGRE: could not record carrier profile state"; return 1; }
+    fi
+    if timeout 5 cfgcli -s "$EOGRE_ENABLE" false >/dev/null 2>&1 && [ "$(eogre_config)" = false ]; then
+      log "EoGRE: carrier profile disabled"
+    else
+      log "EoGRE: could not verify carrier profile is disabled"
+      return 1
+    fi
+  fi
+  tap=$(eogre_tap) && eogre_tap_up || return 0
+  printf '%s\n' "$tap" > "$R/eogre-ifindex.stock" || return 1
+  if ip link set dev gretap2 down && ! eogre_tap_up; then
+    log "EoGRE: br_gre carrier tap brought down"
+  else
+    log "EoGRE: could not bring the carrier tap down"
+    return 1
+  fi
+}
+
+restore_eogre() {
+  local tap
+  if [ -f "$D/eogre-enabled.stock" ]; then
+    if [ "$(eogre_config)" != true ]; then
+      timeout 5 cfgcli -s "$EOGRE_ENABLE" true >/dev/null 2>&1 || return 1
+      [ "$(eogre_config)" = true ] || return 1
+    fi
+    rm -f "$D/eogre-enabled.stock" || return 1
+    log "EoGRE: carrier profile restored"
+  fi
+  if [ -f "$R/eogre-ifindex.stock" ]; then
+    if tap=$(eogre_tap) && [ "$tap" = "$(cat "$R/eogre-ifindex.stock")" ]; then
+      ip link set dev gretap2 up || return 1
+    fi
+    rm -f "$R/eogre-ifindex.stock"
+  fi
 }
 
 # ---------- apply ----------
@@ -535,10 +630,11 @@ apply() {
   local q=$1 d net w old from r m p a
   CHANGED=0
   for d in eth0 eth0.1999 $LAN_IF; do
-    [ -d /sys/class/net/$d ] || { log "ABORT: $d missing"; return 1; }
+    [ -d /sys/class/net/$d ] || { log "ABORT: $d missing"; return 2; }
   done
-  [ "$(master eth0.1999)" = $LAN_IF ] || { log "ABORT: tagged port eth0.1999 is not in $LAN_IF"; return 1; }
-  net=$(lan_net); [ -n "$net" ] || { log "ABORT: no IPv4 subnet on $LAN_IF"; return 1; }
+  [ "$(master eth0.1999)" = $LAN_IF ] || { log "ABORT: tagged port eth0.1999 is not in $LAN_IF"; return 2; }
+  net=$(lan_net); [ -n "$net" ] || { log "ABORT: no IPv4 subnet on $LAN_IF"; return 2; }
+  disable_eogre || { log "ABORT: offload requires the carrier EoGRE tunnel to be down"; return 2; }
   echo $net > $R/lan_net
 
   # 1. IPv4 forwarding. Some units boot with it off globally, and the vendor stack can switch it off
@@ -577,8 +673,12 @@ apply() {
   # 5. eth0 (untagged) joins the LAN bridge next to eth0.1999 (tagged, never touched). Both ports are
   #    isolated so broadcasts are not reflected between them.
   bridge -d link show dev eth0.1999 2>/dev/null | grep -q "isolated on" || bridge link set dev eth0.1999 isolated on
-  if [ "$(master eth0)" != $LAN_IF ]; then
-    from=$(master eth0)
+  from=$(master eth0)
+  if [ "$PROFILE" = r7 ] && [ ! -f "$R/eth0-master.stock" ]; then
+    # R7 can already have both eth0 and eth0.1999 in bridge0 before offload applies.
+    printf '%s\n' "${from:-none}" > "$R/eth0-master.stock" || return 1
+  fi
+  if [ "$from" != "$LAN_IF" ]; then
     ip link set eth0 nomaster 2>/dev/null
     ip link set eth0 master $LAN_IF || { log "ABORT: eth0 could not join $LAN_IF"; return 1; }
     CHANGED=1; log "eth0: ${from:-none} -> $LAN_IF"
@@ -615,11 +715,11 @@ apply() {
 # Takes the offload path down. LAN routing and forwarding stay, so clients on the stock (tagged)
 # path keep internet; "revert all" (used by uninstall) also removes them and restores ip_forward.
 revert() {
-  local f a m p r net w
+  local f a m p r net w original current
   [ -d /sys/module/aod_dbpump ] && echo N > $P/enable
   if ls $R/sw-*.stock > /dev/null 2>&1; then
     for f in $R/sw-*.stock; do a=${f##*/sw-}; a=${a%.stock}; /usr/sbin/switch reg w $a $(($(cat $f))) > /dev/null 2>&1; done
-  else
+  elif [ "$PROFILE" != r7 ]; then
     m=0; for p in $LAN_PORTS; do m=$((m | (1 << (2 * p)))); done
     r=$(reg 1962); [ -n "$r" ] && /usr/sbin/switch reg w 1962 $((r | m)) > /dev/null 2>&1
     for p in $LAN_PORTS; do
@@ -629,10 +729,18 @@ revert() {
   rm -f $R/sw-*.stock
   bridge link set dev eth0 isolated off 2>/dev/null
   bridge link set dev eth0.1999 isolated off 2>/dev/null
-  if [ "$(master eth0)" != br_gre ]; then
-    ip link set eth0 nomaster 2>/dev/null
-    [ -d /sys/class/net/br_gre ] && ip link set eth0 master br_gre
+  current=$(master eth0)
+  original=br_gre
+  if [ "$PROFILE" = r7 ]; then
+    original=$(cat "$R/eth0-master.stock" 2>/dev/null || echo "${current:-none}")
   fi
+  if [ "$original" != "${current:-none}" ]; then
+    ip link set eth0 nomaster 2>/dev/null
+    if [ "$original" != none ] && [ -d "/sys/class/net/$original/bridge" ]; then
+      ip link set eth0 master "$original"
+    fi
+  fi
+  rm -f "$R/eth0-master.stock"
   [ "$(master eth0.1999)" = $LAN_IF ] || ip link set eth0.1999 master $LAN_IF
   ip link set eth0 up; ip link set eth0.1999 up
   grep -q "^aod_dbpump " /proc/modules && rmmod aod_dbpump
@@ -645,6 +753,22 @@ revert() {
     rm -f $R/wan $R/lan_net $R/ip_forward.stock $R/no_mss
   fi
   log "reverted${1:+ ($1)}: eth0=$(master eth0) pump=$(grep -c '^aod_dbpump ' /proc/modules)"
+  if [ "$1" = failed ] || [ "$1" = all ] || [ ! -f "$D/ENABLED" ]; then
+    restore_eogre || { log "EoGRE: restore failed; retry 'offload.sh off'"; return 1; }
+  fi
+}
+
+activate_offload() {
+  local rc
+  apply && return 0
+  rc=$?
+  if [ "$rc" = 2 ]; then  # failed a prerequisite before changing the LAN
+    restore_eogre || log "EoGRE: restore failed; retry 'offload.sh off'"
+  else
+    log "apply failed -> revert"
+    revert failed
+  fi
+  return "$rc"
 }
 
 # ---------- relearn ----------
@@ -670,7 +794,7 @@ relearn() {  # [IP ...]; none = every client on the untagged port
 bounce() {  # last resort: full revert + apply, the old manual fix
   log "bounce: $*"
   locked revert; sleep 5
-  locked apply || { log "bounce: re-apply failed -> revert"; locked revert; return 1; }
+  locked activate_offload || return 1
   : > $R/seen
 }
 
@@ -715,14 +839,12 @@ daemon() {
     i=$((i + 1)); [ $i -le 60 ] || { log "vendor LAN or IPACM never came up; not applying"; return 0; }
     sleep 5
   done
-  # The stock services can reset forwarding while they initialize.
-  settle_until=$(( $(uptime_s) + BOOT_DELAY ))
-  while [ -f "$D/ENABLED" ]; do
-    locked enable_forwarding "$(wan_if)"
-    remaining=$((settle_until - $(uptime_s)))
-    [ "$remaining" -gt 0 ] || break
-    [ "$remaining" -le 5 ] || remaining=5
-    sleep "$remaining"
+  # Give cfgmgr time to initialize before disabling EoGRE and enabling the LAN path.
+  remaining=$BOOT_DELAY
+  while [ "$remaining" -gt 0 ] && [ -f "$D/ENABLED" ]; do
+    if [ "$remaining" -le 5 ]; then sleep "$remaining"; break; fi
+    sleep 5
+    remaining=$((remaining - 5))
   done
   [ -f $D/ENABLED ] || { log "disabled; exit"; return 0; }
 
@@ -732,9 +854,10 @@ daemon() {
   if [ $n -gt 3 ]; then
     rm -f $D/ENABLED; touch $D/DISABLED_BY_GUARD; sync
     log "GUARD: offload failed to stay up on 3 boots in a row; disabled. 'offload.sh on' re-enables it."
+    locked restore_eogre || log "EoGRE: restore failed; retry 'offload.sh off'"
     return 0
   fi
-  locked apply || { log "apply failed -> revert"; locked revert; return 0; }
+  locked activate_offload || return 0
   applied_at=$(uptime_s)
   : > $R/seen; : > $R/verify; : > $R/bounced
 
@@ -821,12 +944,15 @@ daemon() {
 
 # ---------- status ----------
 status() {
-  local st w net ok sw p have mac ip s
+  local st w net ok sw p have mac ip s gre tap
   if [ -f $D/ENABLED ]; then st=enabled; elif [ -f $D/DISABLED_BY_GUARD ]; then st="OFF (boot guard tripped; 'offload.sh on' to retry)"; else st=off; fi
   echo "offload:  $st, daemon $(systemctl is-active $UNIT 2>/dev/null), profile $PROFILE, kernel $(uname -r)"
   w=$(wan_if); net=$(lan_net)
   echo "wan:      ${w:-none (data call down)}   lan: ${net:-?}   ip_forward=$(cat /proc/sys/net/ipv4/ip_forward) $LAN_IF.forwarding=$(cat /proc/sys/net/ipv4/conf/$LAN_IF/forwarding 2>/dev/null)"
   echo "path:     eth0 in $(master eth0)   guard $(guard_ok && echo ok || echo missing)   pump $(cat $P/enable 2>/dev/null || echo unloaded)"
+  gre=$(eogre_config); tap=absent
+  if eogre_tap >/dev/null; then tap=$(eogre_tap_up && echo up || echo down); fi
+  echo "EoGRE:    carrier profile=${gre:-unavailable}   br_gre tap=$tap"
   if [ -n "$w" ] && [ -n "$net" ]; then
     ok=1
     iptables -w -C FORWARD -s $net -i $LAN_IF -o $w -j ACCEPT 2>/dev/null || ok=0
@@ -850,7 +976,7 @@ status() {
 case "$1" in
   daemon)  daemon ;;
   aic-boot|r3-boot)
-    case "$PROFILE" in r3|r4) ;; *) exit 0 ;; esac
+    case "$PROFILE" in r3|r4|r7) ;; *) exit 0 ;; esac
     [ -f "$D/ENABLED" ] || exit 0
     exec 8> /run/aod311nk-offload-install.lock
     flock -n 8 || exit 0
@@ -867,13 +993,14 @@ case "$1" in
   on)
     rm -f $D/DISABLED_BY_GUARD; echo 0 > $D/bootcount; touch $D/ENABLED; sync
     OFFLOAD_DELAY=${OFFLOAD_DELAY:-5} sh $D/offload.sh boot || exit 1
-    echo "enabled; applying in about $((${OFFLOAD_DELAY:-5} + 5)) s. Check with: sh $D/offload.sh status" ;;
+    echo "startup requested; offload applies after EoGRE is down. Check with: sh $D/offload.sh status" ;;
   off)
     rm -f $D/ENABLED; sync
     if systemctl is-active -q $UNIT; then echo "disabled; the daemon reverts within 20 s"
-    else locked revert; echo "disabled and reverted"; fi ;;
-  apply)   locked apply ;;
+    else locked revert && echo "disabled and reverted"; fi ;;
+  apply)   locked activate_offload ;;
   revert)  locked revert $2 ;;
+  eogre-restore) locked restore_eogre ;;  # used by the installer before uninstalling
   relearn) shift; relearn "$@" ;;
   status)  status ;;
   log)     tail -n 30 -f $LOG ;;
@@ -6106,7 +6233,7 @@ AAAAAAAAAABQXAEA5QEAAAAAAAAAAAAAAQAAAAAAAAA=
 AOD_PAYLOAD_EOF
 }
 
-SUM_OFFLOAD=7cebfaf2f6e62ec484fd0d114a1f7bbde82fe1dbb3b359b88a4ff283651fa883
+SUM_OFFLOAD=b47e50ae3ccf7fd5084b170d31fdde6eb5cd6ca4b2b8ad604a2c725efa4e2003
 SUM_265=6f5eaddca9e2307ccfb763a32f76e531c9ddab6a513fff901408c25d6cbcc9f5
 SUM_268=74e957a373f1cb9d5b14bc555b2a30f1d389dffe7f5cbffbe7fabe9ae4645cee
 SUM_281=046221d72dda3f78007d9951cc442a5ca83e3b78679a903ecbd64c76a600d5c9

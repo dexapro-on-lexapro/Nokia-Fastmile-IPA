@@ -1,6 +1,6 @@
 # Nokia FastMile IPA
 
-`install.sh` installs IPA hardware download offload on the Airtel/Nokia AOD311NK. The self-contained installer selects the module and LAN settings from the running kernel.
+`install.sh` installs IPA hardware download offload on the Nokia FastMile. The self-contained installer selects the module and LAN settings from the running kernel.
 
 | Revision | Kernel | Default switch ports | Startup |
 | --- | --- | --- | --- |

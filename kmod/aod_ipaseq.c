@@ -21,8 +21,9 @@
  *     from /proc/device-tree), holds an IPA clock vote around every access;
  *   - refuses unless ep's SEQ and UCP_CFG read exactly the EoGRE values above (this also
  *     proves the address arithmetic before anything is written);
- *   - writes SEQ = new_seq (default 0x4), then UCP_CFG = 0;
- *   - re-asserts once a second if the driver re-programs the pipe (ioss reconnect);
+ *   - with mux_id, check untagged source NAT and select the live PDN before
+ *     switching SEQ. Relinquish the pipe if the driver reconfigures it;
+ *   - without mux_id, retain the legacy sequencer-only experiment;
  *   - dead-man: unless "confirm" is set to Y within deadman_s seconds (default 300),
  *     restores the saved values by itself (lockout protection);
  *   - rmmod restores the saved values. A reboot restores everything.
@@ -50,6 +51,7 @@ extern void ipa3_inc_client_enable_clks(struct aod_ipa_client_log *id);
 extern void ipa3_dec_client_disable_clks(struct aod_ipa_client_log *id);
 
 #define REG_NAT		0x100C
+#define REG_HDR		0x1010
 #define REG_HDR_META	0x101C
 #define REG_SEQ		0x103C
 #define REG_UCP_CFG	0x1074
@@ -59,6 +61,13 @@ extern void ipa3_dec_client_disable_clks(struct aod_ipa_client_log *id);
 #define SEQ_EOGRE	0x17		/* DMA_UCP_2ND_PKT_PROCESS */
 #define UCP_EOGRE	0x1001F		/* EN | HANDLE_PPPOE_UNTAGGED_IN_TUNNEL */
 #define UCP_MASK	0x1FFFF
+#define MUX_MASK	0x00ff0000
+#define HDR_LEN_MASK	0x3000003f /* IPA 4.5+ splits the length across two fields */
+#define HDR_META_OFFSET_VALID	0x40
+
+static unsigned int mux_id;
+module_param(mux_id, uint, 0444);
+MODULE_PARM_DESC(mux_id, "R1 untagged PDN mux, 1..254 (0 = legacy sequencer only)");
 
 static unsigned long ipa_reg_pa;
 module_param(ipa_reg_pa, ulong, 0444);
@@ -89,7 +98,9 @@ module_param(dryrun, bool, 0444);
 MODULE_PARM_DESC(dryrun, "Y = only read and report, never write");
 
 /* read-only status */
-static unsigned int orig_seq, orig_ucp, cur_seq, cur_ucp, cur_meta, cur_nat;
+static unsigned int orig_seq, orig_ucp, orig_meta, cur_seq, cur_ucp, cur_meta, cur_nat, cur_hdr;
+module_param(orig_meta, uint, 0444);
+module_param(cur_hdr, uint, 0444);
 module_param(orig_seq, uint, 0444);
 module_param(orig_ucp, uint, 0444);
 module_param(cur_seq, uint, 0444);
@@ -129,10 +140,30 @@ static void snapshot(void)
 	cur_ucp = R(REG_UCP_CFG);
 	cur_meta = R(REG_HDR_META);
 	cur_nat = R(REG_NAT);
+	cur_hdr = R(REG_HDR);
+}
+
+static bool untagged_snat(void)
+{
+	return (cur_nat & 3) == 1 &&
+		(cur_hdr & (HDR_LEN_MASK | HDR_META_OFFSET_VALID)) == 14;
+}
+
+static bool uplink_active(void)
+{
+	return cur_seq == new_seq && !cur_ucp && untagged_snat() &&
+		(cur_meta & MUX_MASK) == (mux_id << 16);
 }
 
 static void install(void)
 {
+	/* Same field as ipa3_cfg_ep_metadata(). The XLAT filter matches it
+	 * BEFORE source NAT can supply the PDN's own metadata.
+	 */
+	if (mux_id && (orig_meta & MUX_MASK) != (mux_id << 16)) {
+		W(REG_HDR_META, (orig_meta & ~MUX_MASK) | (mux_id << 16));
+		FLUSH(REG_HDR_META);
+	}
 	W(REG_SEQ, new_seq);
 	FLUSH(REG_SEQ);
 	W(REG_UCP_CFG, 0);
@@ -142,10 +173,24 @@ static void install(void)
 
 static void restore(void)
 {
-	W(REG_UCP_CFG, orig_ucp);
-	FLUSH(REG_UCP_CFG);
-	W(REG_SEQ, orig_seq);
-	FLUSH(REG_SEQ);
+	u32 meta;
+
+	/* Don't overwrite a new endpoint configuration on reconnect. */
+	if (!mux_id || R(REG_UCP_CFG) == 0) {
+		W(REG_UCP_CFG, orig_ucp);
+		FLUSH(REG_UCP_CFG);
+	}
+	if (!mux_id || R(REG_SEQ) == new_seq) {
+		W(REG_SEQ, orig_seq);
+		FLUSH(REG_SEQ);
+	}
+	if (!mux_id || (orig_meta & MUX_MASK) == (mux_id << 16))
+		return;
+	meta = R(REG_HDR_META);
+	if ((meta & MUX_MASK) == (mux_id << 16)) {
+		W(REG_HDR_META, (meta & ~MUX_MASK) | (orig_meta & MUX_MASK));
+		FLUSH(REG_HDR_META);
+	}
 }
 
 static int aod_ipaseq_fn(void *unused)
@@ -157,7 +202,12 @@ static int aod_ipaseq_fn(void *unused)
 
 		clk_on();
 		snapshot();
-		if (deadman_s && !READ_ONCE(confirm) &&
+		if (mux_id && !uplink_active()) {
+			restore();
+			snapshot();
+			reverted = true;
+			pr_warn("aod_ipaseq: endpoint changed, ending uplink trial\n");
+		} else if (deadman_s && !READ_ONCE(confirm) &&
 		    time_after(jiffies, t_start + deadman_s * HZ)) {
 			restore();
 			snapshot();
@@ -188,6 +238,9 @@ static int __init aod_ipaseq_init(void)
 		pr_err("aod_ipaseq: bad new_seq 0x%x\n", new_seq);
 		return -EINVAL;
 	}
+	if (mux_id && (mux_id >= 255 || ep != 8 || ipa_reg_pa != 0x3f40000 ||
+		       new_seq != 4 || !deadman_s || confirm))
+		return -EINVAL;
 	regs = ioremap(ipa_reg_pa, MAP_SIZE);
 	if (!regs)
 		return -ENOMEM;
@@ -196,6 +249,7 @@ static int __init aod_ipaseq_init(void)
 	snapshot();
 	orig_seq = cur_seq;
 	orig_ucp = cur_ucp;
+	orig_meta = cur_meta;
 	pr_info("aod_ipaseq: ep%u seq=0x%x ucp_cfg=0x%x hdr_meta=0x%x nat=0x%x\n",
 		ep, cur_seq, cur_ucp, cur_meta, cur_nat);
 
@@ -211,8 +265,21 @@ static int __init aod_ipaseq_init(void)
 		       ep, orig_seq, orig_ucp);
 		return -ENODEV;
 	}
+	if (mux_id && !untagged_snat()) {
+		pr_err("aod_ipaseq: expected untagged source NAT (hdr=%x nat=%x)\n",
+		       cur_hdr, cur_nat);
+		clk_off();
+		iounmap(regs);
+		return -ENODEV;
+	}
 	install();
 	snapshot();
+	if (mux_id && !uplink_active()) {
+		restore();
+		clk_off();
+		iounmap(regs);
+		return -EIO;
+	}
 	clk_off();
 	pr_info("aod_ipaseq: installed seq=0x%x ucp_cfg=0x%x (dead-man %us unless confirm=Y)\n",
 		cur_seq, cur_ucp, deadman_s);

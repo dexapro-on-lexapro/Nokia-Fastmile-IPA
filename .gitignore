@@ -5,3 +5,4 @@
 kmod/r4/*.ko
 kmod/.cache/
 backups/
+kmod/r1/*.ko

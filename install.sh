@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
-# IPA download offload for the Airtel/Nokia AOD311NK (R1, R3, R4 and R7). Self-contained installer.
+# IPA download offload and optional R1 upload trial for the Airtel/Nokia AOD311NK.
 #
 #   ssh root@192.168.0.1 sh -s -- --check < install.sh
 #   ssh root@192.168.0.1 sh -s < install.sh
@@ -167,6 +167,9 @@ stop_old() {  # stop the running daemon WITHOUT reverting: the new one takes the
   systemctl stop aod-offload 2>/dev/null || true
   systemctl stop offload-boot 2>/dev/null || true
   rm -f $D/ENABLED
+  if [ -f /run/offload/upload ]; then
+    sh "$D/offload.sh" upload off || die "could not stop the running upload trial"
+  fi
 }
 
 uninstall() {
@@ -303,6 +306,11 @@ if [ "$CHECK" = 1 ]; then
     payload_ko_"$PROFILE" | b64d | verify_digest "$KO_SUM" aod_dbpump.ko
     payload_ko_"$PROFILE" | b64d | verify_module_release
   fi
+  if [ "$PROFILE" = r1 ]; then
+    payload_upload_r1 | b64d | verify_digest "$SUM_UPLOAD_R1" aod_ipaseq-r1.ko
+    payload_upload_r1 | b64d | verify_module_release
+    say "upload:     optional R1 trial, off until started from the LAN"
+  fi
   say "preflight passed; verified install payloads"
   exit 0
 fi
@@ -319,6 +327,12 @@ if [ "$PUMP" = 1 ]; then
   verify_module_release < "$T/aod_dbpump.ko"
 fi
 
+if [ "$PROFILE" = r1 ]; then
+  payload_upload_r1 | b64d > "$T/aod_ipaseq-r1.ko"
+  verify_digest "$SUM_UPLOAD_R1" aod_ipaseq-r1.ko < "$T/aod_ipaseq-r1.ko"
+  verify_module_release < "$T/aod_ipaseq-r1.ko"
+fi
+
 # ---------- install ----------
 stop_old
 if ls $D/*.sh > /dev/null 2>&1 && [ ! -f $D/offload.sh ]; then
@@ -331,6 +345,11 @@ mkdir -p $D
 mv $T/offload.sh $D/offload.sh.new && mv $D/offload.sh.new $D/offload.sh
 if [ $PUMP = 1 ]; then mv $T/aod_dbpump.ko $D/aod_dbpump.ko.new && mv $D/aod_dbpump.ko.new $D/aod_dbpump.ko
 else rm -f $D/aod_dbpump.ko; fi
+if [ "$PROFILE" = r1 ]; then
+  mv "$T/aod_ipaseq-r1.ko" "$D/aod_ipaseq-r1.ko.new" && mv "$D/aod_ipaseq-r1.ko.new" "$D/aod_ipaseq-r1.ko"
+else
+  rm -f "$D/aod_ipaseq-r1.ko"
+fi
 cat > $D/offload.conf.new <<EOF
 # aod311nk-offload settings (written by install.sh $(date '+%F %T'); edit, then: offload.sh off; offload.sh on)
 PROFILE=$PROFILE
@@ -383,12 +402,13 @@ EOF
 payload_offload() { cat <<'AOD_PAYLOAD_EOF'
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
-# aod311nk-offload: IPA hardware download offload for the Airtel/Nokia AOD311NK (R1, R3, R4 and R7).
+# aod311nk-offload: IPA downloads on R1/R3/R4/R7 and an optional R1 upload trial.
 # Installed to /systemrw/offload by install.sh. One script does all of the runtime work:
 #
 #   offload.sh status            what is on, each LAN client's offload state, recent log
 #   offload.sh on | off          enable (applies within about a minute) / disable (reverts within 20 s)
 #   offload.sh relearn [IP ...]  make IPACM pick up LAN clients again (this replaces replugging the cable)
+#   offload.sh upload off        stop the R1 upload trial (see mac/test-upload.sh)
 #   offload.sh log               follow the log
 #   offload.sh boot              start the daemon as a systemd unit (ipacm.service runs this at boot)
 #   offload.sh daemon            the daemon itself (started by "boot"; do not run it by hand)
@@ -555,6 +575,200 @@ restore_eogre() {
   fi
 }
 
+# ---------- R1 uplink ----------
+# Wait for IPACM's own rules. Never bounce eth0, edit ipa_config.txt or
+# install a catch-all rule to force traffic through a modem route.
+UP=/sys/module/aod_ipaseq/parameters
+UL_STATE=$R/upload
+ul_error() { echo "upload: $*" >&2; log "upload: $*"; return 1; }
+
+ul_platform() {
+  local node s
+  [ "$PROFILE" = r1 ] && [ "$(uname -r)" = 5.4.265 ] || return 1
+  set -- /proc/device-tree/soc/qcom,ipa@*
+  [ "$#" = 1 ] && [ -d "$1" ] || return 1
+  node=$1
+  [ "$(od -An -tx1 -N4 "$node/reg" | tr -d ' \n')" = 03e00000 ] &&
+    [ "$(od -An -tx1 -N4 "$node/qcom,ipa-cfg-offset" | tr -d ' \n')" = 00140000 ] &&
+    [ "$(od -An -tx1 -N4 "$node/qcom,ipa-hw-ver" | tr -d ' \n')" = 00000015 ] || return 1
+  for s in ipa3_inc_client_enable_clks ipa3_dec_client_disable_clks; do
+    grep -q " __ksymtab_$s$" /proc/kallsyms || return 1
+  done
+}
+
+# The driver emits these debugfs tables to the kernel log. A fresh marker
+# prevents an earlier attach's PDN or filters from satisfying this check.
+ul_dump() {
+  local mark="aod-upload $$ $1 $(cat /proc/uptime)"
+  [ -r "$DBG/$1" ] && echo "$mark" > /dev/kmsg || return 1
+  cat "$DBG/$1" >/dev/null || return 1
+  dmesg | awk -v m="$mark" 'index($0,m) {seen=1; next} seen'
+}
+
+ul_pdn_mux() {
+  # Match the actual rmnet address, not the interface number. Require a
+  # single unambiguous PDN, with a non-reserved QMAP ID in bits 23:16.
+  awk -v addr="$1" '
+    /PDN [0-9]+: ip=/ {
+      n++
+      for (i=1; i<=NF; i++) if ($i == "ip=" addr) {
+        v=tolower($(i+1))
+        if (v !~ /^src_metadata=0x[0-9a-f]+0000,?$/) next
+        sub(/^src_metadata=0x0*/, "", v); sub(/0000,?$/, "", v)
+        if (length(v)>2) next
+        for (j=1;j<=length(v);j++) mux=mux*16+index("0123456789abcdef",substr(v,j,1))-1
+      }
+    }
+    END {if (n!=1 || mux<1 || mux>254) exit 1; print mux}'
+}
+
+ul_filters() {
+  # On 464XLAT the metadata-only SRC_NAT rule must precede the generic
+  # pure ACK / IPv4 routes. A UDP checksum exception has the same mux.
+  awk -v val="$(printf 'val:0x%x)' "$(($1 << 16))")" -v addr="$2" '
+    /ep_idx:/ {
+      ep=($0 ~ /ep_idx:8 /)
+      nat=ep && / act:1 rt_tbl_idx:[1-9][0-9]*[[:space:]]*$/
+      exc=ep && / act:3 /
+      meta=snat=0
+    }
+    exc && /protocol:6 tcp syn/ {syn=1}
+    nat && /attrib_mask:00000200 / {meta=1}
+    nat && /set metadata 1/ {snat=1}
+    nat && snat && !meta && /pure_ack/ {ack=1}
+    nat && snat && !meta && /mask:0xf0000000 val:0x40000000/ {generic=1}
+    nat && snat && meta && /metadata: ofst:0 mask:0xff0000 / && index(tolower($0),val) && !ack && !generic {xlat=1}
+    END {exit !(syn && (xlat || (addr !~ /^192\.0\.0\./ && generic)))}'
+}
+
+ul_wan() {
+  local w addr
+  w=$(wan_if)
+  case "$w" in rmnet_data[0-9]*) ;; *) return 1 ;; esac
+  addr=$(ip -4 -o addr show dev "$w" scope global | awk '$3=="inet" {split($4,a,"/"); print a[1]; exit}')
+  [ -n "$addr" ] && echo "$w $addr"
+}
+
+ul_bytes() {
+  # This rule sees Linux forwarding, including traffic from other clients.
+  iptables -w -L FORWARD -v -x -n | awk -v l="$LAN_IF" -v w="$1" -v net="$(lan_net)" '
+    $3=="ACCEPT" && $4=="all" && $6==l && $7==w && $8==net && $2~/^[0-9]+$/ {print $2; found=1; exit}
+    END {if (!found) exit 1}'
+}
+
+ul_active() {
+  local meta
+  meta=$(cat "$UP/cur_meta" 2>/dev/null) || return 1
+  [ "$(cat "$UP/reverted" 2>/dev/null)" = N ] &&
+    [ "$(cat "$UP/cur_seq")" = 4 ] && [ "$(cat "$UP/cur_ucp")" = 0 ] &&
+    [ "$(cat "$UP/mux_id")" = "$1" ] &&
+    [ "$(( (meta >> 16) & 255 ))" = "$1" ]
+}
+
+ul_stop() {
+  [ -f "$UL_STATE" ] || return 0
+  if [ -d "$UP" ]; then
+    rmmod aod_ipaseq || { ul_error "unload failed"; return 1; }
+  fi
+  rm -f "$UL_STATE"
+  log "upload: CPU path ($1)"
+}
+
+ul_ready() {
+  [ -f "$D/ENABLED" ] && systemctl is-active -q "$UNIT" && health_ok &&
+    [ "$(master eth0)" = "$LAN_IF" ] && guard_ok || return 1
+  case "$(eogre_config)" in false|absent) ;; *) return 1 ;; esac
+  ! eogre_tap_up
+}
+
+ul_trial() {
+  local wan w addr mux bytes tx nat
+  ul_platform || { ul_error "requires R1 5.4.265 with IPA v5.0 and exported clock functions"; return 1; }
+  [ ! -d "$UP" ] || { ul_error "aod_ipaseq already loaded"; return 1; }
+  ul_ready || { ul_error "wait for a healthy download path with EoGRE down"; return 1; }
+  clients | awk -v ip="$1" '$2==ip {ok=1} END {exit !ok}' ||
+    { ul_error "client $1 is not on the untagged LAN"; return 1; }
+  wan=$(ul_wan) || { ul_error "no IPv4 rmnet WAN"; return 1; }
+  w=${wan% *}; addr=${wan#* }
+  # Some R1 builds lack a readable route dump. A hardware NAT entry
+  # with this client's private IP also demonstrates IPACM admission.
+  nat=$(ul_dump ip4_nat | grep -E 'PDN [0-9]+: ip=|Private_IP=')
+  mux=$(printf '%s\n' "$nat" | ul_pdn_mux "$addr") || { ul_error "no unique IPA NAT mux for $addr"; return 1; }
+  printf '%s\n' "$nat" | grep -qF "Private_IP=$1 " || ipacm_routes | grep -qxF "$1" ||
+    { ul_error "IPACM has no NAT entry or download route for $1"; return 1; }
+  ul_dump ip4_flt | ul_filters "$mux" "$addr" || { ul_error "missing or mismatched ep8 SRC_NAT rules for $addr mux=$mux"; return 1; }
+  bytes=$(ul_bytes "$w") && tx=$(cat "/sys/class/net/$w/statistics/tx_bytes") ||
+    { ul_error "missing upload counters"; return 1; }
+  [ "$wan" = "$(ul_wan)" ] || return 1
+  echo "$wan $mux $bytes $tx $1" > "$UL_STATE" || return 1
+  if ! insmod "$D/aod_ipaseq-r1.ko" ipa_reg_pa=0x3f40000 ep=8 mux_id="$mux" deadman_s=120 reassert=0; then
+    rm -f "$UL_STATE"; ul_error "module refused ep8, see dmesg"; return 1
+  fi
+  ul_active "$mux" || { ul_stop "readback failed"; return 1; }
+  log "upload: 120s trial on $wan mux=$mux"
+  echo "Upload trial active for 120 seconds. Test from an untagged LAN client."
+}
+
+ul_check() {
+  local w addr mux bytes tx client
+  read -r w addr mux bytes tx client < "$UL_STATE" &&
+    ul_active "$mux" && [ "$w $addr" = "$(ul_wan)" ] &&
+    [ "$(master eth0)" = "$LAN_IF" ] && systemctl is-active -q ipacm && ! eogre_tap_up
+}
+
+ul_confirm() {
+  local w addr mux bytes tx end sent client
+  [ -f "$UL_STATE" ] && ul_check && ul_ready || return 1
+  read -r w addr mux bytes tx client < "$UL_STATE" && [ "$client" = "$1" ] || return 1
+  [ "$(cat "$UP/confirm")" = N ] || return 1
+  end=$(ul_bytes "$w") && sent=$(cat "/sys/class/net/$w/statistics/tx_bytes") || return 1
+  # Caller has completed an 8 MiB HTTP POST from the LAN. Reject resets
+  # and trials in which either Linux counter saw >=10% of the body.
+  awk -v a="$bytes" -v b="$end" -v x="$tx" -v y="$sent" 'BEGIN {
+    if (a!~/^[0-9]+$/ || b!~/^[0-9]+$/ || x!~/^[0-9]+$/ || y!~/^[0-9]+$/) exit 1
+    printf "CPU upload bytes: FORWARD %.0f, WAN TX %.0f\n",b-a,y-x
+    exit !(b>=a && y>=x && b-a<838861 && y-x<838861)
+  }' || return 1
+  [ "$(ul_dump ip4_nat | ul_pdn_mux "$addr")" = "$mux" ] &&
+    ul_dump ip4_flt | ul_filters "$mux" "$addr" && ul_check || return 1
+  echo Y > "$UP/confirm" && [ "$(cat "$UP/confirm")" = Y ] && ul_check || return 1
+  log "upload: confirmed on $w mux=$mux"
+  echo "Upload enabled for this connection."
+}
+
+ul_watch() {
+  [ -f "$UL_STATE" ] || return 0
+  ul_check || ul_stop "trial expired or uplink changed"
+}
+
+upload() {
+  case "$1" in
+    off) ul_stop requested ;;
+    bytes)
+      ul_platform || { ul_error "requires R1 5.4.265 with IPA v5.0 and exported clock functions"; return 1; }
+      [ ! -d "$UP" ] || { ul_error "aod_ipaseq is already loaded"; return 1; }
+      ul_bytes "$(wan_if)" || ul_error "no active download setup or forwarding counter" ;;
+    trial) ul_trial "$2" ;;
+    confirm)
+      if [ "$3" != 8388608 ] || ! ul_confirm "$2"; then
+        ul_stop "upload test failed" || return 1
+        ul_error "could not verify upload, leaving it on the CPU"
+      fi ;;
+    *) ul_error "use mac/test-upload.sh from a LAN client, or offload.sh upload off" ;;
+  esac
+}
+
+ul_status() {
+  local state
+  [ "$PROFILE" = r1 ] || return 0
+  if [ ! -f "$UL_STATE" ]; then
+    if [ -d "$UP" ]; then state="unmanaged aod_ipaseq"; else state="CPU (trial available)"; fi
+  elif ! ul_check; then state="expired or changed, reverting"
+  elif [ "$(cat "$UP/confirm")" = Y ]; then state="confirmed for this connection"
+  else state="trial (120 s timeout)"; fi
+  echo "upload:   $state"
+}
+
 # ---------- apply ----------
 # Idempotent. Sets CHANGED=1 when eth0 had to be (re)joined to the LAN bridge: IPACM drops its LAN
 # clients whenever eth0 changes bridge, so the daemon must then make them re-announce themselves.
@@ -716,6 +930,7 @@ apply() {
 # path keep internet; "revert all" (used by uninstall) also removes them and restores ip_forward.
 revert() {
   local f a m p r net w original current
+  ul_stop revert || return 1
   [ -d /sys/module/aod_dbpump ] && echo N > $P/enable
   if ls $R/sw-*.stock > /dev/null 2>&1; then
     for f in $R/sw-*.stock; do a=${f##*/sw-}; a=${a%.stock}; /usr/sbin/switch reg w $a $(($(cat $f))) > /dev/null 2>&1; done
@@ -866,6 +1081,9 @@ daemon() {
     sleep 5; tick=$((tick + 1)); now=$(uptime_s)
     locked enable_forwarding "$(wan_if)"
 
+    if [ -f "$UL_STATE" ]; then
+      locked ul_watch
+    fi
     # New client (or a known MAC with a new IP) on the untagged port -> relearn it once, then check
     # 20 s later that IPACM really routes it; if not, fall back to one bounce for that client.
     for pair in $(clients | tr ' ' '='); do
@@ -880,7 +1098,7 @@ daemon() {
         awk -v t=$now '$1 > t' $R/verify > $R/verify.tmp; mv $R/verify.tmp $R/verify
         if have=$(ipacm_routes); then
           for ip in $due; do
-            if echo "$have" | grep -qx "$ip"; then log "client $ip: offloaded"
+            if echo "$have" | grep -qx "$ip"; then log "client $ip: download route installed"
             elif grep -qx "$ip" $R/bounced; then log "client $ip: still not in IPACM after a bounce; leaving it on the CPU path"
             else echo $ip >> $R/bounced; bounce "client $ip not in IPACM after relearn" || return 0
             fi
@@ -950,6 +1168,7 @@ status() {
   w=$(wan_if); net=$(lan_net)
   echo "wan:      ${w:-none (data call down)}   lan: ${net:-?}   ip_forward=$(cat /proc/sys/net/ipv4/ip_forward) $LAN_IF.forwarding=$(cat /proc/sys/net/ipv4/conf/$LAN_IF/forwarding 2>/dev/null)"
   echo "path:     eth0 in $(master eth0)   guard $(guard_ok && echo ok || echo missing)   pump $(cat $P/enable 2>/dev/null || echo unloaded)"
+  ul_status
   gre=$(eogre_config); tap=absent
   if eogre_tap >/dev/null; then tap=$(eogre_tap_up && echo up || echo down); fi
   echo "EoGRE:    carrier profile=${gre:-unavailable}   br_gre tap=$tap"
@@ -966,7 +1185,7 @@ status() {
   echo "clients on the untagged port:"
   clients | while read -r mac ip; do
     if [ -z "$have" ]; then s="(IPACM state unreadable)"
-    elif echo "$have" | grep -qx "$ip"; then s="offloaded"
+    elif echo "$have" | grep -qx "$ip"; then s="download route installed"
     else s="NOT in IPACM -> run: offload.sh relearn $ip"; fi
     echo "  $ip  $mac  $s"
   done
@@ -996,16 +1215,247 @@ case "$1" in
     echo "startup requested; offload applies after EoGRE is down. Check with: sh $D/offload.sh status" ;;
   off)
     rm -f $D/ENABLED; sync
+    locked ul_stop disabled || exit 1
     if systemctl is-active -q $UNIT; then echo "disabled; the daemon reverts within 20 s"
     else locked revert && echo "disabled and reverted"; fi ;;
+  upload)  shift; locked upload "$@" ;;
   apply)   locked activate_offload ;;
   revert)  locked revert $2 ;;
   eogre-restore) locked restore_eogre ;;  # used by the installer before uninstalling
   relearn) shift; relearn "$@" ;;
   status)  status ;;
   log)     tail -n 30 -f $LOG ;;
-  *) sed -n '3,13p' $0; exit 2 ;;
+  *) sed -n '3,14p' $0; exit 2 ;;
 esac
+AOD_PAYLOAD_EOF
+}
+
+payload_upload_r1() { cat <<'AOD_PAYLOAD_EOF'
+f0VMRgEBAQAAAAAAAAAAAAEAKAABAAAAAAAAAAAAAAB0LAAAAAAABTQAAAAAACgAJAAjAAQAAAAU
+AAAAAwAAAEdOVQBNHq2mRbUu0hUjPQNwt9vit66XAAYAAAABAAAAAAEAAExpbnV4AAAAAAAAAHQA
+n+V0MJ/lABCQ5QAgk+WCM6DhgiOB4AEqguI8IILiACCS5QQggOVBLYPiNCCC4gIggeAAIJLlCCCA
+5QEqg+IcIILiAiCB4AAgkuUMIIDlASqD4gwgguICIIHgACCS5QE6g+IQIIDlEDCD4gMQgeAAMJHl
+FDCA5R7/L+EAAAAAAAAAADggn+UQMJLlAzAD4gEAU+MIAAAaFACS5c8EwOP/CMDj/wzA44AAwOMO
+AEDiEA9v4aACoOEe/y/hAACg4x7/L+EAAAAAUBCf5VAwn+UEIJHlBDCT5QMAUuENAAAaCDCR5QAA
+U+MKAAAaEEAt6eP//+sAAFDjEIC9CAwwkeUYIJHl/zgD4gIIU+EBAKADAACgExCAvegAAKDjHv8v
+4QAAAAAAAAAAzDCf5QTgLeXIIJ/lGACT5QAAUOMSAAAKHBCT5QDIoOH/6AHiAAhe4Q0AAAoA4JLl
+/xjB4wwQgeEcAAHjAMCT5Y7jgOAOwIzgABCM5U7wf/UAEJLlgQOA4AAQk+UAEIHgABCR5QBQkug8
+EAHjAACT5YzDgeAMAIDgAOCA5U7wf/UA4JLlAACT5Y4TgeCOw6DhARCA4AAQkeV0EAHjAcCM4AwA
+gOAAwKDjAMCA5U7wf/UAIJLlghOB4AAgk+UBIILgACCS5SAgk+UBIILiICCD5QTwneQAAAAAAAAA
+ACghn+V0AAHjMEAt6SAxn+UAEJLlgQOA4AAQk+UAEIHgGACT5QAAUOMzAAAKAACR5QAAUOMwAAAK
+ABCS5TwAAeOBA4DgABCT5QAQgeAAEJHlBACS5QEAUOEMAAAaAMCS5TwQAeMAAJPlKOCT5YzDgeAM
+AIDgAOCA5U7wf/UAAJLlgBOB4AAAk+UBEIDgABCR5RgQk+UAAFHjMIC9CBzgk+UBWKDh/+gO4gEI
+XuEwgL0IABCS5RwAAeMAwJPlgROA4AHAjOAAEJzl/0gB4gQAVeEwgL0Y/xjB4w4QgeEAEIzlTvB/
+9QAgkuUAMJPlggOA4AAwg+AAMJPlMIC96CQAk+UAAIHlTvB/9QAQkuV0AAHjgQOA4AAQk+UAEIHg
+ABCR5RgQk+UAAFHjy///CsH//+oAAAAAAAAAAAAAn+X+///qCAAAAHBALekcQZ/lHGGf5f7//+sA
+AFDjAQAACgAAoONwgL3o+g+g4/7//+v+///rAABQ4/X//xosMNTlAABT4/L//xotMNTlAABT4+//
+/xoGAKDh/v//6xf//+sYMJTlAABT4woAAApF///rAABQ4wcAABqR///rD///67AAn+UBMKDjLDDE
+5f7//+vZ///r3v//6pxQn+UYMJXlAABT4xMAAAouINTlAABS4xAAABqEIJ/lZBCg45EDA+AAIJLl
+AjBD4DAglOUCAHPhCAAAWnr//+v4/v/rATCg4xgQleUsMMTlVACf5dQgxOH+///r5f//6hww1eUA
+AFPj4v//CgQw1OUXAFPj3///GjT//+vp/v/rNBCU5SQAn+UBEIHiNBCE5f7//+vX///qAAAAAAgA
+AAAAAAAAAAAAAAAAAAA1AAAAhQAAADdALelQQp/lUFKf5TgAlOUAIJXlAABQ4wQAAApQMOvnAABT
+4wEAABoeAFLjBQAAmgAQoOEoAp/l/v//6xUA4OMM0I3iMIC96AQQleX/AFHjADCgkwEwoIMXAFHj
+ATCDAwAAU+MCAAAK+AGf5f7//+vx///qGDCU5QAAU+MPAAAK/gBT4wgAUpMBIKATACCgA/0HUOMB
+IIITBABR4wEgghMAAFLj5P//GhgwleUAAFPj4f//Ci4w1OUAAFPj3v//GgIaoOP+///rAABQ4wAA
+hOULAOAD2f//CowBn+X+///r/v//6wgwlOUMEJTlBCCU5RAAlOUkMITlHBCE5SgghOUEAI3lABCN
+5WABn+UAEJXl/v//6y0w1OUAAFPjBAAACv7//+tIAZ/l/v//6wAAoOPC///qKDDU5RcAU+MEAAAa
+JDCU5Swhn+VTMPDnAgBT4QkAAAr+///rAACU5f7//+skMJTlKCCU5QAQleUIAZ/l/v//6xIA4OOw
+///qGDCU5QAAU+MKAAAK/v//6wAAUOMHAAAaECCU5RQQlOXcAJ/l/v//6/7//+sAAJTl/v//6+//
+/+r+///r/v//6xgwlOUAAFPjCAAACv7//+sAAFDjBQAAGv7//+v+///rAACU5f7//+sEAODjlP//
+6v7//+sYMJXlBgCU6YQAn+X+///rgDCf5YAAn+UAIODjABCg4wAwk+UwMITlcDCf5f7//+sAUKDh
+AQpw4wgAAJo8AITlNACf5f7//+v+///r/v//6wAAlOX+///rPACU5Xv//+r+///rPFCE5bP//+oA
+AAAAAAAAAMMAAADtAAAACAAAAA0BAABOAQAAHwABAHUBAADCAQAA/gEAAAAAAAAAAAAATQIAABBA
+LelQQJ/lPACU5QAAUOMAAAAK/v//6y0w1OUAAFPjCgAAGiww1OUAAFPjBwAAGigAn+X+///r/v//
+6/7//+v+///rGACf5QYAlOn+///rAACU5RBAvej+///qAAAAAAgAAABYAgAAAAAAAAAAAACwsLCA
+hAAAALCwsIDIAAAAsLCogCgBAACwAISABAIAALCwqYA8AwAAsLCwgEgDAACwsKqAATRhb2RfaXBh
+c2VxOiBlbmRwb2ludCBjaGFuZ2VkLCBlbmRpbmcgdXBsaW5rIHRyaWFsCgABNGFvZF9pcGFzZXE6
+IGRlYWQtbWFuIGV4cGlyZWQgKG5vIGNvbmZpcm0gaW4gJXVzKTogcmVzdG9yZWQgc2VxPTB4JXgg
+dWNwPTB4JXgKAAE2YW9kX2lwYXNlcTogcGlwZSByZS1wcm9ncmFtbWVkIGJ5IGRyaXZlcjsgcmUt
+YXBwbGllZCAoIyV1KQoAATNhb2RfaXBhc2VxOiBiYWQgaXBhX3JlZ19wYT0lbHggLyBlcD0ldQoA
+ATNhb2RfaXBhc2VxOiBiYWQgbmV3X3NlcSAweCV4CgABNmFvZF9pcGFzZXE6IGVwJXUgc2VxPTB4
+JXggdWNwX2NmZz0weCV4IGhkcl9tZXRhPTB4JXggbmF0PTB4JXgKAAE2YW9kX2lwYXNlcTogZHJ5
+cnVuLCBub3RoaW5nIHdyaXR0ZW4KAAEzYW9kX2lwYXNlcTogZXAldSBpcyBub3QgaW4gdGhlIEVv
+R1JFIHN0YXRlIChzZXEgMHgleCwgdWNwIDB4JXgpOyByZWZ1c2luZwoAATNhb2RfaXBhc2VxOiBl
+eHBlY3RlZCB1bnRhZ2dlZCBzb3VyY2UgTkFUIChoZHI9JXggbmF0PSV4KQoAATZhb2RfaXBhc2Vx
+OiBpbnN0YWxsZWQgc2VxPTB4JXggdWNwX2NmZz0weCV4IChkZWFkLW1hbiAldXMgdW5sZXNzIGNv
+bmZpcm09WSkKAGFvZF9pcGFzZXEAATZhb2RfaXBhc2VxOiB1bmxvYWRlZCwgcmVzdG9yZWQgc2Vx
+PTB4JXggdWNwX2NmZz0weCV4CgBBT0RfSVBBU0VRAC93L2FvZF9pcGFzZXEuYwAAAAAAALCpAoAA
+AAAAsLCogHJldmVydGVkAHJlYXNzZXJ0cwBhcHBsaWVkAGN1cl9uYXQAY3VyX21ldGEAY3VyX3Vj
+cABjdXJfc2VxAG9yaWdfdWNwAG9yaWdfc2VxAGN1cl9oZHIAb3JpZ19tZXRhAGRyeXJ1bgByZWFz
+c2VydABjb25maXJtAGRlYWRtYW5fcwBuZXdfc2VxAGVwAGlwYV9yZWdfcGEAbXV4X2lkAGRlc2Ny
+aXB0aW9uPUFPRDMxMU5LOiBub3JtYWwgSVBBIHVwbGluayBzZXF1ZW5jZXIgb24gdGhlIFJUSyBl
+dGggcHJvZHVjZXIgKHVuZG8gRW9HUkUgVUNQKQBsaWNlbnNlPUdQTABwYXJtdHlwZT1yZXZlcnRl
+ZDpib29sAHBhcm10eXBlPXJlYXNzZXJ0czp1aW50AHBhcm10eXBlPWFwcGxpZWQ6dWludABwYXJt
+dHlwZT1jdXJfbmF0OnVpbnQAcGFybXR5cGU9Y3VyX21ldGE6dWludABwYXJtdHlwZT1jdXJfdWNw
+OnVpbnQAcGFybXR5cGU9Y3VyX3NlcTp1aW50AHBhcm10eXBlPW9yaWdfdWNwOnVpbnQAcGFybXR5
+cGU9b3JpZ19zZXE6dWludABwYXJtdHlwZT1jdXJfaGRyOnVpbnQAcGFybXR5cGU9b3JpZ19tZXRh
+OnVpbnQAcGFybT1kcnlydW46WSA9IG9ubHkgcmVhZCBhbmQgcmVwb3J0LCBuZXZlciB3cml0ZQBw
+YXJtdHlwZT1kcnlydW46Ym9vbABwYXJtPXJlYXNzZXJ0OlkgPSByZS1hcHBseSBpZiB0aGUgSVBB
+IGRyaXZlciByZS1wcm9ncmFtcyB0aGUgcGlwZQBwYXJtdHlwZT1yZWFzc2VydDpib29sAHBhcm09
+Y29uZmlybTpZID0ga2VlcCB0aGUgY2hhbmdlIChjYW5jZWxzIHRoZSBkZWFkLW1hbikAcGFybXR5
+cGU9Y29uZmlybTpib29sAHBhcm09ZGVhZG1hbl9zOkF1dG8tcmVzdG9yZSBhZnRlciB0aGlzIG1h
+bnkgc2Vjb25kcyB1bmxlc3MgY29uZmlybT1ZICgwID0gb2ZmKQBwYXJtdHlwZT1kZWFkbWFuX3M6
+dWludABwYXJtPW5ld19zZXE6U2VxdWVuY2VyIHRvIGluc3RhbGwgKGRlZmF1bHQgMHg0ID0gMk5E
+X1BLVF9QUk9DRVNTX1BBU1NfTk9fREVDX1VDUCkAcGFybXR5cGU9bmV3X3NlcTp1aW50AHBhcm09
+ZXA6SVBBIGVuZHBvaW50IG9mIFJUS19FVEhFUk5FVF9QUk9EIChkZWZhdWx0IDgpAHBhcm10eXBl
+PWVwOnVpbnQAcGFybT1pcGFfcmVnX3BhOlBoeXNpY2FsIElQQV9DRkcgYmFzZSA9IGlwYS1iYXNl
+ICsgcWNvbSxpcGEtY2ZnLW9mZnNldCAocmVxdWlyZWQpAHBhcm10eXBlPWlwYV9yZWdfcGE6dWxv
+bmcAcGFybT1tdXhfaWQ6UjEgdW50YWdnZWQgUEROIG11eCwgMS4uMjU0ICgwID0gbGVnYWN5IHNl
+cXVlbmNlciBvbmx5KQBwYXJtdHlwZT1tdXhfaWQ6dWludABkZXBlbmRzPQBuYW1lPWFvZF9pcGFz
+ZXEAdmVybWFnaWM9NS40LjI2NSBwcmVlbXB0IG1vZF91bmxvYWQgQVJNdjcgcDJ2OCAAAAAAAAAA
+AAAAAAAAAAAkAf8ALAAAAAkAAAAAAAAAAAAAACQB/wA0AAAAEwAAAAAAAAAAAAAAJAH/ACAAAAAb
+AAAAAAAAAAAAAAAkAf8AEAAAACMAAAAAAAAAAAAAACQB/wAMAAAALAAAAAAAAAAAAAAAJAH/AAgA
+AAA0AAAAAAAAAAAAAAAkAf8ABAAAADwAAAAAAAAAAAAAACQB/wAkAAAARQAAAAAAAAAAAAAAJAH/
+ACgAAABOAAAAAAAAAAAAAAAkAf8AFAAAAFYAAAAAAAAAAAAAACQB/wAcAAAAYAAAAAAAAAAAAAAA
+JAH/AC0AAABnAAAAAAAAAAAAAACkAf8AHAAAAHAAAAAAAAAAAAAAAKQB/wAuAAAAeAAAAAAAAAAA
+AAAAJAH/ABgAAACCAAAAAAAAAAAAAAAkAf8ABAAAAIoAAAAAAAAAAAAAACQB/wAAAAAAjQAAAAAA
+AAAAAAAAJAH/ADgAAACYAAAAAAAAAAAAAAAkAf8AGAAAAAgAAAAEAAAAkAIAAJsCAAB4AAAAAQAA
+ACwBAAABAAAAAAAAAAAAAAAAAAAAYW9kX2lwYXNlcQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAABHQ0M6IChEZWJpYW4gMTIuMi4wLTE0KSAxMi4yLjAAAEdDQzog
+KERlYmlhbiAxMi4yLjAtMTQpIDEyLjIuMABBLgAAAGFlYWJpAAEkAAAABTctQQAGCgdBCAEJAhIC
+FAEVARcDGAEZARoCHgQiAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwADAAAAAAAAAAAA
+AAAAAAMABQAAAAAAAAAAAAAAAAADAAcAAAAAAAAAAAAAAAAAAwANAAAAAAAAAAAAAAAAAAMAFAAA
+AAAAAAAAAAAAAAADABgAAAAAAAAAAAAAAAAAAwAdAAEAAAAAAAAAAAAAAAAAGgAEAAAAKgQAAAkA
+AAABABUAGgAAADMEAAAQAAAAAQAVAC0AAABDBAAAMAAAAAEAFQABAAAAAAAAAAAAAAAAAAIARAAA
+AAAAAAAYAAAAAQACAEwAAAAAAAAAAAAAAAAAAwBPAAAAAAAAAIQAAAACAAMAAQAAAHwAAAAAAAAA
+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
+AQAWAAAGAAAEAQAAFAAAAAEAFgAQBgAAGAEAABQAAAABABYAIgYAACwBAAAUAAAAAQAWADIGAABA
+AQAAFAAAAAEAFgA9BgAAVAEAABQAAAABABYAUAYAAGgBAAAUAAAAAQAWAAEAAAAAAAAAAAAAAAAA
+DQABAAAAAAAAAAAAAAAAABQAAQAAAAAAAAAAAAAAAAAVAAEAAAAqBAAAAAAAAAAAFQBfBgAAAAAA
+AAAAAAAQAAAAewYAAAAAAAAAAAAAEAAAAIoGAAAAAAAAAAAAABAAAACaBgAAAAAAAEACAAARABoA
+qAYAAAAAAAAAAAAAEAAAAL8GAAAAAAAAAAAAABAAAADHBgAAAAAAAGgAAAASAAcA1gYAAAAAAAAA
+AAAAEAAAAOoGAAAAAAAAAAAAABAAAAD/BgAAAAAAAJQCAAASAAUACwcAAAAAAAAAAAAAEAAAABsH
+AAAAAAAAAAAAABAAAAAjBwAAAAAAAAAAAAAQAAAAMAcAAAAAAAAAAAAAEAAAADcHAAAAAAAAAAAA
+ABAAAABUBwAAAAAAAAAAAAAQAAAAXAcAAAAAAAAAAAAAEAAAAHMHAAAAAAAAAAAAABAAAAAAJGQA
+X19VTklRVUVfSURfZGVwZW5kczI4AF9fVU5JUVVFX0lEX25hbWUyNwBfX1VOSVFVRV9JRF92ZXJt
+YWdpYzI2AF9ub3RlXzYAJGEAc25hcHNob3QAdW50YWdnZWRfc25hdAB1cGxpbmtfYWN0aXZlAGlu
+c3RhbGwAcmVzdG9yZQBjbGtfb2ZmAGFvZF9pcGFzZXFfZm4AYW9kX2lwYXNlcV9pbml0AGFvZF9p
+cGFzZXFfZXhpdABfX3BhcmFtX3N0cl9yZXZlcnRlZABfX3BhcmFtX3N0cl9yZWFzc2VydHMAX19w
+YXJhbV9zdHJfYXBwbGllZABfX3BhcmFtX3N0cl9jdXJfbmF0AF9fcGFyYW1fc3RyX2N1cl9tZXRh
+AF9fcGFyYW1fc3RyX2N1cl91Y3AAX19wYXJhbV9zdHJfY3VyX3NlcQBfX3BhcmFtX3N0cl9vcmln
+X3VjcABfX3BhcmFtX3N0cl9vcmlnX3NlcQBfX3BhcmFtX3N0cl9jdXJfaGRyAF9fcGFyYW1fc3Ry
+X29yaWdfbWV0YQBfX3BhcmFtX3N0cl9kcnlydW4AX19wYXJhbV9zdHJfcmVhc3NlcnQAX19wYXJh
+bV9zdHJfY29uZmlybQBfX3BhcmFtX3N0cl9kZWFkbWFuX3MAX19wYXJhbV9zdHJfbmV3X3NlcQBf
+X3BhcmFtX3N0cl9lcABfX3BhcmFtX3N0cl9pcGFfcmVnX3BhAF9fcGFyYW1fc3RyX211eF9pZABj
+bG9nAHJlZ3MAdF9zdGFydAB0YXNrAF9fVU5JUVVFX0lEX2Rlc2NyaXB0aW9uNjcAX19VTklRVUVf
+SURfbGljZW5zZTY2AF9fVU5JUVVFX0lEX3JldmVydGVkdHlwZTY1AF9fVU5JUVVFX0lEX3JlYXNz
+ZXJ0c3R5cGU2NABfX1VOSVFVRV9JRF9hcHBsaWVkdHlwZTYzAF9fVU5JUVVFX0lEX2N1cl9uYXR0
+eXBlNjIAX19VTklRVUVfSURfY3VyX21ldGF0eXBlNjEAX19VTklRVUVfSURfY3VyX3VjcHR5cGU2
+MABfX1VOSVFVRV9JRF9jdXJfc2VxdHlwZTU5AF9fVU5JUVVFX0lEX29yaWdfdWNwdHlwZTU4AF9f
+VU5JUVVFX0lEX29yaWdfc2VxdHlwZTU3AF9fVU5JUVVFX0lEX2N1cl9oZHJ0eXBlNTYAX19VTklR
+VUVfSURfb3JpZ19tZXRhdHlwZTU1AF9fVU5JUVVFX0lEX2RyeXJ1bjU0AF9fVU5JUVVFX0lEX2Ry
+eXJ1bnR5cGU1MwBfX1VOSVFVRV9JRF9yZWFzc2VydDUyAF9fVU5JUVVFX0lEX3JlYXNzZXJ0dHlw
+ZTUxAF9fVU5JUVVFX0lEX2NvbmZpcm01MABfX1VOSVFVRV9JRF9jb25maXJtdHlwZTQ5AF9fVU5J
+UVVFX0lEX2RlYWRtYW5fczQ4AF9fVU5JUVVFX0lEX2RlYWRtYW5fc3R5cGU0NwBfX1VOSVFVRV9J
+RF9uZXdfc2VxNDYAX19VTklRVUVfSURfbmV3X3NlcXR5cGU0NQBfX1VOSVFVRV9JRF9lcDQ0AF9f
+VU5JUVVFX0lEX2VwdHlwZTQzAF9fVU5JUVVFX0lEX2lwYV9yZWdfcGE0MgBfX1VOSVFVRV9JRF9p
+cGFfcmVnX3BhdHlwZTQxAF9fVU5JUVVFX0lEX211eF9pZDQwAF9fVU5JUVVFX0lEX211eF9pZHR5
+cGUzOQBfX3BhcmFtX3JldmVydGVkAF9fcGFyYW1fcmVhc3NlcnRzAF9fcGFyYW1fYXBwbGllZABf
+X3BhcmFtX2N1cl9uYXQAX19wYXJhbV9jdXJfbWV0YQBfX3BhcmFtX2N1cl91Y3AAX19wYXJhbV9j
+dXJfc2VxAF9fcGFyYW1fb3JpZ191Y3AAX19wYXJhbV9vcmlnX3NlcQBfX3BhcmFtX2N1cl9oZHIA
+X19wYXJhbV9vcmlnX21ldGEAX19wYXJhbV9kcnlydW4AX19wYXJhbV9yZWFzc2VydABfX3BhcmFt
+X2NvbmZpcm0AX19wYXJhbV9kZWFkbWFuX3MAX19wYXJhbV9uZXdfc2VxAF9fcGFyYW1fZXAAX19w
+YXJhbV9pcGFfcmVnX3BhAF9fcGFyYW1fbXV4X2lkAGlwYTNfaW5jX2NsaWVudF9lbmFibGVfY2xr
+cwBwYXJhbV9vcHNfdWludABwYXJhbV9vcHNfdWxvbmcAX190aGlzX21vZHVsZQBfX2FlYWJpX3Vu
+d2luZF9jcHBfcHIwAGlvdW5tYXAAY2xlYW51cF9tb2R1bGUAa3RocmVhZF9zaG91bGRfc3RvcABt
+c2xlZXBfaW50ZXJydXB0aWJsZQBpbml0X21vZHVsZQB3YWtlX3VwX3Byb2Nlc3MAaW9yZW1hcABr
+dGhyZWFkX3N0b3AAcHJpbnRrAGlwYTNfZGVjX2NsaWVudF9kaXNhYmxlX2Nsa3MAamlmZmllcwBr
+dGhyZWFkX2NyZWF0ZV9vbl9ub2RlAHBhcmFtX29wc19ib29sAAAAfAAAAAIHAACAAAAAAgYAAMQA
+AAACBwAAIAEAAAIHAAAkAQAAAgYAAPwBAAACBwAAAAIAAAIGAAA0AwAAAgYAADgDAAACBwAAQAMA
+AB2bAABEAwAAAgYAAFQDAAAclAAAbAMAAByVAABwAwAAHJQAAJgDAAAcjQAAzAMAAByaAAAwBAAA
+HJoAAGgEAAAcmgAAcAQAAAIHAAB0BAAAAgYAAHgEAAACBAAAfAQAAAIGAACABAAAApwAAIQEAAAC
+BAAAiAQAAAIEAAA4AAAAHJoAAGwAAAAcmgAAxAAAAByYAADcAAAAHI0AAOAAAAAcDwAAEAEAABya
+AAAgAQAAHB8AACgBAAAcmgAAVAEAABwfAABcAQAAHJIAAHABAAAcmgAAiAEAABwTAACgAQAAHJoA
+AKQBAAAcHwAArAEAABySAAC0AQAAHBkAALgBAAAcDwAAyAEAABwWAADUAQAAHBwAANgBAAAcHwAA
+4AEAABySAADsAQAAHB8AAPwBAAAcmgAAHAIAABydAAA0AgAAHI0AADgCAAAcHAAAPAIAABwfAABE
+AgAAHJIAAFACAAAclwAAXAIAAAIHAABgAgAAAgYAAGQCAAACBAAAaAIAAAIEAABsAgAAAgYAAHAC
+AAACBAAAdAIAAAIEAAB8AgAAAgQAAIACAAACBAAAhAIAAAIEAACIAgAAApwAAIwCAAACIgAAkAIA
+AAIEAAAUAAAAHJkAADQAAAAcjQAAOAAAABwcAAA8AAAAHA8AAEAAAAAcHwAATAAAAByaAABYAAAA
+HZIAAFwAAAACBwAAYAAAAAIGAABkAAAAAgQAAAAAAAAqAQAAAAAAAACRAAAIAAAAKgEAABAAAAAq
+AQAAGAAAACoBAAAgAAAAKgEAACgAAAAqAQAAMAAAACoBAAAAAAAAKgIAAAAAAAAAkQAAAAAAACoD
+AAAAAAAAAJEAAAAAAAACBQAABAAAAAKQAAAIAAAAAp4AABAAAAACBwAAFAAAAAIFAAAYAAAAApAA
+ABwAAAACjgAAJAAAAAIHAAAoAAAAAgUAACwAAAACkAAAMAAAAAKOAAA4AAAAAgcAADwAAAACBQAA
+QAAAAAKQAABEAAAAAo4AAEwAAAACBwAAUAAAAAIFAABUAAAAApAAAFgAAAACjgAAYAAAAAIHAABk
+AAAAAgUAAGgAAAACkAAAbAAAAAKOAAB0AAAAAgcAAHgAAAACBQAAfAAAAAKQAACAAAAAAo4AAIgA
+AAACBwAAjAAAAAIFAACQAAAAApAAAJQAAAACjgAAnAAAAAIHAACgAAAAAgUAAKQAAAACkAAAqAAA
+AAKOAACwAAAAAgcAALQAAAACBQAAuAAAAAKQAAC8AAAAAo4AAMQAAAACBwAAyAAAAAIFAADMAAAA
+ApAAANAAAAACjgAA2AAAAAIHAADcAAAAAgUAAOAAAAACkAAA5AAAAAKeAADsAAAAAgcAAPAAAAAC
+BQAA9AAAAAKQAAD4AAAAAp4AAAABAAACBgAABAEAAAIFAAAIAQAAApAAAAwBAAACngAAFAEAAAIH
+AAAYAQAAAgUAABwBAAACkAAAIAEAAAKOAAAoAQAAAgYAACwBAAACBQAAMAEAAAKQAAA0AQAAAo4A
+ADwBAAACBgAAQAEAAAIFAABEAQAAApAAAEgBAAACjgAAUAEAAAIGAABUAQAAAgUAAFgBAAACkAAA
+XAEAAAKPAABkAQAAAgcAAGgBAAACBQAAbAEAAAKQAABwAQAAAo4AAHgBAAACBwAACAAAAAIEAAAM
+AAAAAgQAAPQAAAAClgAAAAIAAAKTAAAALnN5bXRhYgAuc3RydGFiAC5zaHN0cnRhYgAubm90ZS5n
+bnUuYnVpbGQtaWQALm5vdGUuTGludXgALnJlbC50ZXh0AC5yZWwuaW5pdC50ZXh0AC5yZWwuZXhp
+dC50ZXh0AC5BUk0uZXh0YWIALnJlbC5BUk0uZXhpZHgALnJvZGF0YS5zdHIxLjEALkFSTS5leHRh
+Yi5pbml0LnRleHQALnJlbC5BUk0uZXhpZHguaW5pdC50ZXh0AC5BUk0uZXh0YWIuZXhpdC50ZXh0
+AC5yZWwuQVJNLmV4aWR4LmV4aXQudGV4dAAucm9kYXRhAC5tb2RpbmZvAC5yZWxfX3BhcmFtAC5y
+ZWwuZGF0YQAucmVsLmdudS5saW5rb25jZS50aGlzX21vZHVsZQAuaW5pdC5wbHQALmJzcwAubm90
+ZS5HTlUtc3RhY2sALmNvbW1lbnQALkFSTS5hdHRyaWJ1dGVzAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAbAAAABwAAAAIAAAAAAAAANAAAACQAAAAAAAAAAAAAAAQAAAAA
+AAAALgAAAAcAAAACAAAAAAAAAFgAAAAYAAAAAAAAAAAAAAAEAAAAAAAAAD4AAAABAAAABgAAAAAA
+AABwAAAAjAQAAAAAAAAAAAAABAAAAAAAAAA6AAAACQAAAEAAAAAAAAAAyCUAAMgAAAAhAAAAAwAA
+AAQAAAAIAAAAlQAAAAEAAAAGAAAAAAAAAPwEAACUAgAAAAAAAAAAAAAEAAAAAAAAAEQAAAAJAAAA
+QAAAAAAAAACQJgAAUAEAACEAAAAFAAAABAAAAAgAAADDAAAAAQAAAAYAAAAAAAAAkAcAAGgAAAAA
+AAAAAAAAAAQAAAAAAAAAUwAAAAkAAABAAAAAAAAAAOAnAABQAAAAIQAAAAcAAAAEAAAACAAAADEB
+AAABAAAABgAAAGgAAAD4BwAAAQAAAAAAAAAAAAAAAQAAAAAAAABiAAAAAQAAAAIAAAAAAAAA+QcA
+AAAAAAAAAAAAAAAAAAEAAAAAAAAAcQAAAAEAAHCCAAAAAAAAAPwHAAA4AAAAAwAAAAAAAAAEAAAA
+AAAAAG0AAAAJAAAAQAAAAAAAAAAwKAAAQAAAACEAAAALAAAABAAAAAgAAAB8AAAAAQAAADIAAAAA
+AAAANAgAAKsCAAAAAAAAAAAAAAEAAAABAAAAiwAAAAEAAAACAAAAAAAAAN8KAAAAAAAAAAAAAAAA
+AAABAAAAAAAAAKQAAAABAABwggAAAAAAAADgCgAACAAAAAUAAAAAAAAABAAAAAAAAACgAAAACQAA
+AEAAAAAAAAAAcCgAABAAAAAhAAAADwAAAAQAAAAIAAAAuQAAAAEAAAACAAAAAAAAAOgKAAAAAAAA
+AAAAAAAAAAABAAAAAAAAANIAAAABAABwggAAAAAAAADoCgAACAAAAAcAAAAAAAAABAAAAAAAAADO
+AAAACQAAAEAAAAAAAAAAgCgAABAAAAAhAAAAEgAAAAQAAAAIAAAA5wAAAAEAAAACAAAAAAAAAPAK
+AACfAAAAAAAAAAAAAAABAAAAAAAAAO8AAAABAAAAAgAAAAAAAACPCwAAcwQAAAAAAAAAAAAAAQAA
+AAAAAAD8AAAAAQAAAAIAAAAAAAAABBAAAHwBAAAAAAAAAAAAAAQAAAAAAAAA+AAAAAkAAABAAAAA
+AAAAAJAoAABgAgAAIQAAABYAAAAEAAAACAAAAAgBAAABAAAAAwAAAAAAAACAEQAAHQAAAAAAAAAA
+AAAABAAAAAAAAAAEAQAACQAAAEAAAAAAAAAA8CoAABAAAAAhAAAAGAAAAAQAAAAIAAAAEgEAAAEA
+AAADAAAAAAAAAKARAABAAgAAAAAAAAAAAAAEAAAAAAAAAA4BAAAJAAAAQAAAAAAAAAAAKwAAEAAA
+ACEAAAAaAAAABAAAAAgAAAAsAQAAAQAAAAIAAABAAgAA4BMAAAEAAAAAAAAAAAAAAAEAAAAAAAAA
+NgEAAAgAAAADAAAAAAAAAOQTAABAAAAAAAAAAAAAAAAEAAAAAAAAADsBAAABAAAAAAAAAAAAAADk
+EwAAAAAAAAAAAAAAAAAAAQAAAAAAAABLAQAAAQAAADAAAAAAAAAA5BMAAEAAAAAAAAAAAAAAAAEA
+AAABAAAAVAEAAAMAAHAAAAAAAAAAACQUAAAvAAAAAAAAAAAAAAABAAAAAAAAAAEAAAACAAAAAAAA
+AAAAAABUFAAA8AkAACIAAACNAAAABAAAABAAAAAJAAAAAwAAAAAAAAAAAAAARB4AAIIHAAAAAAAA
+AAAAAAEAAAAAAAAAEQAAAAMAAAAAAAAAAAAAABArAABkAQAAAAAAAAAAAAABAAAAAAAAAA==
 AOD_PAYLOAD_EOF
 }
 
@@ -6233,7 +6683,8 @@ AAAAAAAAAABQXAEA5QEAAAAAAAAAAAAAAQAAAAAAAAA=
 AOD_PAYLOAD_EOF
 }
 
-SUM_OFFLOAD=b47e50ae3ccf7fd5084b170d31fdde6eb5cd6ca4b2b8ad604a2c725efa4e2003
+SUM_UPLOAD_R1=28a9211ced4f54b12f0ebdfad71b2634508c3acea45072df809a78887971f77a
+SUM_OFFLOAD=41e1c154ee5b42177aa5f932b751f4d7b7f76286d03102ec1275ead921170aa9
 SUM_265=6f5eaddca9e2307ccfb763a32f76e531c9ddab6a513fff901408c25d6cbcc9f5
 SUM_268=74e957a373f1cb9d5b14bc555b2a30f1d389dffe7f5cbffbe7fabe9ae4645cee
 SUM_281=046221d72dda3f78007d9951cc442a5ca83e3b78679a903ecbd64c76a600d5c9

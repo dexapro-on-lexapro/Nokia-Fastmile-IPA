@@ -1,6 +1,6 @@
 # Nokia FastMile IPA
 
-`install.sh` installs IPA hardware download offload on the Airtel/Nokia AOD311NK. The self-contained installer selects the module and LAN settings from the running kernel.
+`install.sh` installs IPA hardware download offload on the Airtel/Nokia AOD311NK. On **R1 only**, it also installs an optional IPv4 upload trial. The module passed a [live R1 upload test](docs/UL-OFFLOAD.md#live-r1-result-2026-12-15) using the older download setup. The unified installation has only been tested offline. Downloads start normally and uploads stay on the CPU until you start the trial.
 
 | Revision | Kernel | Default switch ports | Startup |
 | --- | --- | --- | --- |
@@ -32,7 +32,27 @@ cat /proc/sys/net/ipv4/ip_forward
 cat /proc/sys/net/ipv4/conf/bridge0/forwarding
 ```
 
-Look for `daemon active`, `offloaded` beside LAN clients with an IPA route, and `1` for both forwarding values. The EoGRE status line shows the carrier profile setting and whether the tap is absent, down, or up. With the pump selected, `path` shows `pump Y`.
+Look for `daemon active`, `download route installed` beside LAN clients with an IPA route, and `1` for both forwarding values. The EoGRE status line shows the carrier profile setting and whether the tap is absent, down, or up. With the pump selected, `path` shows `pump Y`.
+
+## Test R1 uploads
+
+Use a quiet network and keep a recovery path available. This test changes the Ethernet producer for **all LAN clients** and may interrupt connectivity. It sends two 8 MiB POSTs of zero bytes to an HTTPS endpoint you choose. Use a server that accepts the full body and returns HTTP 2xx without a redirect.
+
+From a Mac or Linux computer on the untagged Ethernet LAN, supply the router's root SSH destination, the computer's LAN IPv4 address and the upload URL. Use one IPv4 address per Ethernet MAC during the test. A tagged VLAN on the same adapter can move the client between bridge ports. Use the same SSH setup you use to reach the unit. Replace the example values.
+
+```sh
+sh mac/test-upload.sh root@192.168.0.1 192.168.0.182 https://your-server.example/upload
+```
+
+The helper checks that the first upload crosses the router CPU, starts a 120-second trial and repeats the upload. It confirms only after the full second POST succeeds and both Linux upload counters see less than 10% of the body. If the test fails, it requests rollback. If SSH drops, the module restores the previous settings when the unconfirmed trial expires.
+
+In the unit's root shell, check for `upload:   confirmed for this connection` with `/bin/sh /systemrw/offload/offload.sh status`. To switch just uploads back to the CPU, run the following command.
+
+```sh
+/bin/sh /systemrw/offload/offload.sh upload off
+```
+
+A confirmation lasts for the current connection. Rebooting, reverting, or changing the WAN interface or IPv4 address ends it. See [R1 checks and troubleshooting](docs/UL-OFFLOAD.md) for the evidence to collect before testing other revisions.
 
 ## Startup after reboot
 

@@ -1,4 +1,51 @@
-# Uplink offload and download headroom (2026-12-03, no device connected)
+# Uplink offload and download headroom
+
+## R1 trial in the unified installer
+
+Use the [LAN test in the README](../README.md#test-r1-uploads) with this checkout's installer. The module passed one live R1 trial. R3 and R4 upload support is still pending. The standalone scripts and R4 binary under `router/` belong to the earlier experiments below.
+
+### Live R1 result (2026-12-15)
+
+On kernel `5.4.265`, both 8 MiB IPv4 HTTPS POSTs to Cloudflare returned HTTP 200. Each used untagged Ethernet. The counters cover the transfer and surrounding traffic.
+
+| Path | Transfer rate | Linux FORWARD delta | rmnet TX delta | UCP exceptions |
+| --- | ---: | ---: | ---: | ---: |
+| CPU baseline | 35.2 Mbit/s | 9,626,288 B | 9,626,288 B | +7,203 |
+| IPA trial | 30.7 Mbit/s | 602 B | 698 B | +0 |
+
+The trial showed CPU bypass. It did not demonstrate a speed improvement. The baseline used the DHCP address. The trial used a different address on the same adapter after isolating the untagged link, cycling the existing download setup and relearning the client. IPACM then had a LAN route and installed a private NAT entry during the transfer. A subsequent HTTPS download succeeded and tagged management remained reachable.
+
+The dry run found a 14-byte Ethernet header, source NAT enabled, SEQ `0x17`, UCP `0x1001f` and metadata **already** set to `0x10000`. The module switched to SEQ `4` and UCP `0`. This run did not exercise a mux correction.
+
+The live trial loaded the packaged R1 module from temporary storage alongside the existing `offload-boot` service. Its temporary controller checked the legacy four-rule guard, the existing unrestricted LAN-to-WAN counter, an absent carrier tap and an inactive GRE bridge. The carrier profile stayed configured. The unified installer, persistent startup and behavior after WAN reconnect remain unverified on hardware.
+
+### Activation checks
+
+The R1 capture has an IPv4 NAT PDN for `192.0.0.2` with source metadata `0x10000`. The ep 8 filter sequence includes a SYN exception, a UDP checksum exception, an XLAT source NAT rule matching that metadata, then generic ACK and IPv4 rules. The XLAT match happens before NAT writes PDN metadata. A stale ingress mux could therefore select a different modem route. This is a hypothesis for the previous failure.
+
+The trial reads the current rmnet address, matches a single IPA NAT PDN, and checks the ep 8 rules. It requires an untagged client with an IPACM route or private NAT entry. On a `192.0.0.x` WAN, it also requires the matching XLAT rule before the generic rules. Missing or ambiguous state leaves the CPU path intact. The trial never re-seats eth0 or rewrites the firmware's IPA configuration.
+
+The R1 module checks the stock sequencer, UCP command, source NAT and 14-byte Ethernet header. It sets only the mux field in the metadata register before switching sequencers. It checks readback and stops on endpoint changes. The daemon checks WAN identity, bridge membership, IPACM and the carrier tap every five seconds. The test compares client delivery with Linux forwarding and WAN TX counters. This measures CPU bypass indirectly. It cannot establish that every flow or protocol is offloaded.
+
+### Device test checklist
+
+1. Capture the two transfer rates, both CPU byte deltas, and `sh /systemrw/offload/offload.sh status`. Keep other clients idle. Their uploads count toward the cutoff.
+2. If the helper refuses the trial, record the exact message. For a module refusal, collect `dmesg | grep aod_ipaseq | tail -10`. For missing filters or NAT metadata, check the current data call and IPACM client admission. Avoid forcing filters or confirming by hand.
+3. On success, check fresh TCP connections, DNS, a sustained upload, and downloads. Check the tagged management path too. Run `sh /systemrw/offload/offload.sh upload off` and verify CPU uploads and download offload still work. Repeat across a WAN reconnect before expanding support.
+
+### Rebuild and run offline checks
+
+The checked-in R1 config comes from the R1 kernel with the vendor signing key path cleared. Use a verified Linux 5.4.265 tarball. The packer replaces only the R1 upload payload and runtime checksum. It leaves the shipped pumps intact.
+
+```sh
+sh kmod/build.sh r1 /path/to/linux-5.4.265.tar.xz
+python3 kmod/pack-r1.py
+sh tests/ipaseq.sh
+sh tests/upload.sh
+sh tests/client.sh
+```
+
+## Earlier investigation (2026-12-03 to 2026-12-05)
 
 ## Root cause: why upload never left the CPU
 
@@ -105,3 +152,13 @@ Bufferbloat (≈300 ms loaded) can't be shaped once traffic is offloaded, so it'
 - **Testing notes:**
   - Cloudflare `__down` (429) and OVH both throttled repeated downloads; Hetzner `fsn1-speed` worked.
   - Never flood ICMP through the LAN while testing: it hung IPACM's conntrack listener, and only a reboot fixed it.
+
+## Persistent R1 legacy service (2026-12-16)
+
+The live R1 uses the legacy `offload-boot.sh` service. Its startup script now launches `r1-upload-auto.sh` when `/systemrw/offload/UPLOAD_AUTO` exists. The original startup script is saved as `offload-boot.sh.before-upload-auto`. The controller waits for an untagged client with an IPA route or NAT entry, checks the R1 hardware, WAN address, mux and filters, and loads the module. After a further configuration check it confirms the module automatically. This automatic confirmation does not perform a LAN upload test.
+
+The controller checks the WAN, endpoint and IPA filters every 20 seconds and unloads its module if these checks fail. A 120-second kernel timeout protects the initial unconfirmed activation. It resumes attempts while the enable flags remain present. The module is automatically enabled only after the download service is active. It may wait indefinitely for a client route.
+
+Live activation was verified with an 8 MiB HTTPS POST. HTTP returned 200 and the Linux upload forwarding counter increased by 1,322 bytes. The boot hook and shell syntax were inspected. A reboot test has not been performed.
+
+To disable upload offload without disabling download offload, remove `/systemrw/offload/UPLOAD_AUTO` and stop `r1-upload-auto.service`. The controller unloads the upload module when it exits. The source for the legacy controller is `legacy/r1-upload-auto.sh`.

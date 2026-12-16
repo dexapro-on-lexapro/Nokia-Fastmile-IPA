@@ -65,13 +65,13 @@ There's no link change, and other clients aren't affected. The daemon does this:
 
 ## Not changed (known limits)
 
-- Upload still goes through the CPU (`docs/UL-OFFLOAD.md`). IPv6 is not offloaded.
+- Upload defaults to the CPU. R1 has an [optional IPv4 trial](UL-OFFLOAD.md). IPv6 is not offloaded.
 - The pump is still a 5 kHz kernel thread (`PLAN.md` phase 3).
 - A **source**/**inferred** cause becomes **proven** only after a device test. The IPACM route check in particular depends on the `ip4_rt` dump format, which was confirmed on R4 only. On R1, if the dump can't be read, the daemon falls back to the byte counter.
 
 ## Device test checklist for `install.sh` (not yet run)
 
-1. Fresh install on R1 and on R4 over SSH on the tagged port. Then a client on the untagged port with DHCP: `status` shows `offloaded` within about 30 s, with no replug.
+1. Fresh install on R1 and on R4 over SSH on the tagged port. Then a client on the untagged port with DHCP: `status` shows `download route installed` within about 30 s, with no replug.
 2. Upgrade over the old `main` (R1) and `r4` scripts, with the SSH session running through the untagged port. The session must survive.
 3. A second client, a lease change, and a laptop that sleeps more than 10 minutes. Each comes back offloaded (`offload.sh log` shows `relearn` → `offloaded`).
 4. `ip link set eth0 nomaster; ip link set eth0 master br_gre` (simulates the vendor). Within 20 s: re-joined, every client relearned.

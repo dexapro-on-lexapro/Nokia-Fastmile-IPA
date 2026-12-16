@@ -1,6 +1,6 @@
 # Nokia FastMile IPA
 
-`install.sh` installs IPA hardware download offload on the Airtel/Nokia AOD311NK. On **R1 only**, it also installs an optional IPv4 upload trial. The module passed a [live R1 upload test](docs/UL-OFFLOAD.md#live-r1-result-2026-12-15) using the older download setup. The unified installation has only been tested offline. Downloads start normally and uploads stay on the CPU until you start the trial.
+`install.sh` installs IPA hardware download offload on the Nokia FastMile and selects the module and LAN settings from the running kernel. On **R1 only**, it also installs an optional IPv4 upload trial. The module passed a [live R1 upload test](docs/UL-OFFLOAD.md#live-r1-result-2026-12-15) using the older download setup. The unified installation has only been tested offline. Downloads start normally and uploads stay on the CPU until you start the trial.
 
 | Revision | Kernel | Default switch ports | Startup |
 | --- | --- | --- | --- |

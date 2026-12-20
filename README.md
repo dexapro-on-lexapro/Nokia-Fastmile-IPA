@@ -1,6 +1,8 @@
 # Nokia FastMile IPA
 
-`install.sh` installs IPA hardware download offload on the Nokia FastMile and selects the module and LAN settings from the running kernel. On **R1 only**, it also installs an optional IPv4 upload trial. The module passed a [live R1 upload test](docs/UL-OFFLOAD.md#live-r1-result-2026-12-15) using the older download setup. The unified installation has only been tested offline. Downloads start normally and uploads stay on the CPU until you start the trial.
+`install.sh` installs IPA download offload and experimental **persistent IPv4 upload offload** on the Nokia FastMile. It selects the modules and LAN settings from the running kernel. Downloads start normally. To enable uploads, [run the LAN test once](#enable-persistent-uploads). A passing test saves the setting across reboots, WAN reconnects and same-revision installer upgrades.
+
+Only the [legacy R1 setup](docs/R1-VENDOR-INVESTIGATION.md#client-recovery-trial-on-r1-16-december-2026) has demonstrated CPU bypass after reboot on hardware. The unified installer has been tested offline. Earlier R4 trials stalled IPv4 connections. The R7 module uses the R4 kernel configuration as a starting point and checks a stock R7 module's layout before loading. See [checks and limitations](docs/UL-OFFLOAD.md).
 
 | Revision | Kernel | Default switch ports | Startup |
 | --- | --- | --- | --- |
@@ -34,7 +36,9 @@ cat /proc/sys/net/ipv4/conf/bridge0/forwarding
 
 Look for `daemon active`, `download route installed` beside LAN clients with an IPA route, and `1` for both forwarding values. The EoGRE status line shows the carrier profile setting and whether the tap is absent, down, or up. With the pump selected, `path` shows `pump Y`.
 
-## Test R1 uploads
+## Enable persistent uploads
+
+Check that `--check` reports automatic startup. With manual startup, the download path still works, but the upload test refuses to start. An upgrade from the legacy R1 controller keeps its existing `UPLOAD_AUTO` selection for XLAT.
 
 Use a quiet network and keep a recovery path available. This test changes the Ethernet producer for **all LAN clients** and may interrupt connectivity. It sends two 8 MiB POSTs of zero bytes to an HTTPS endpoint you choose. Use a server that accepts the full body and returns HTTP 2xx without a redirect.
 
@@ -46,13 +50,15 @@ sh mac/test-upload.sh root@192.168.0.1 192.168.0.182 https://your-server.example
 
 The helper checks that the first upload crosses the router CPU, starts a 120-second trial and repeats the upload. It confirms only after the full second POST succeeds and both Linux upload counters see less than 10% of the body. If the test fails, it requests rollback. If SSH drops, the module restores the previous settings when the unconfirmed trial expires.
 
-In the unit's root shell, check for `upload:   confirmed for this connection` with `/bin/sh /systemrw/offload/offload.sh status`. To switch just uploads back to the CPU, run the following command.
+In the unit's root shell, run `/bin/sh /systemrw/offload/offload.sh status`. Look for `upload:   endpoint configured` and a saved scope such as `persistence=r4 xlat`. On reboot the daemon waits for an untagged client and matching IPACM rules. Automatic restoration checks the configuration without sending another POST. The status line describes the endpoint; individual flows can still use the CPU.
+
+To switch just uploads back to the CPU and clear the saved confirmation:
 
 ```sh
 /bin/sh /systemrw/offload/offload.sh upload off
 ```
 
-A confirmation lasts for the current connection. Rebooting, reverting, or changing the WAN interface or IPv4 address ends it. See [R1 checks and troubleshooting](docs/UL-OFFLOAD.md) for the evidence to collect before testing other revisions.
+`offload.sh off` suspends both directions and retains the upload setting for `offload.sh on`. After changing firmware revision or switching between XLAT and native IPv4, clear the old selection with `upload off` and repeat the LAN test.
 
 ## Startup after reboot
 

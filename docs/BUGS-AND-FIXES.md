@@ -63,9 +63,50 @@ There's no link change, and other clients aren't affected. The daemon does this:
 | 3.4 | **The boot-loop guard turns offload off for good.** The boot counter was reset only after 10 minutes of uptime *and* a passing health check. Three short boots in a row (for example, power cuts) were therefore counted as a crash loop. `ENABLED` was renamed, and offload stayed off on every later boot without any visible message. | proven: code | The counter goes up only right before the module loads (about 1–2 min into a boot), and resets 3 minutes after a healthy apply. A trip is shown in `offload.sh status`, and `offload.sh on` clears it. |
 | 3.5 | `offload-boot.log` was trimmed only at boot. A watcher that logs register resets every 20 s grows it on flash with no limit. | proven: code | The log is trimmed hourly, and consecutive identical lines are written once. |
 
+## 4. Double MASQUERADE: WARN flood in `nf_nat_setup_info`, possible resets
+
+**Symptom (R4, 2026-12-12).** `dmesg` filled with `WARNING: ... nf_nat_setup_info+0x93c/0x944`
+several times per second whenever a LAN client moved traffic, and `/log/lowSeverity` grew by
+megabytes. The stack always showed `br_nf_pre_routing → ip_forward → ip_output → masquerade_tg`.
+The unit reset every 10–20 min (`/configs/reboot_history`, originator `Unknown`); the kernel runs
+`panic_on_oops=1` and `panic=5`, so one escalation of the WARN path is enough to reboot.
+
+**Cause.** The vendor firewall already installs an unrestricted WAN masquerade:
+
+```text
+-A POSTROUTING -o rmnet_data0 -j MASQUERADE --random
+```
+
+The offload applied its own rule at the top of the same chain:
+
+```text
+-A POSTROUTING -s 192.168.10.0/24 -o rmnet_data0 -j MASQUERADE
+```
+
+`MASQUERADE` is a **non-terminating** nat target, so evaluation continues into the vendor rule and
+`nf_nat_setup_info()` runs a second time for a conntrack that is already confirmed. That is exactly
+the condition the kernel warns about. Stock firmware has only one rule and never warns; the extra
+rule is only useful when the vendor rule is missing (some boots/WAN replays rebuild the chain).
+
+**Fix.** Add the rule only when no source-unrestricted vendor rule exists, and accept either form in
+`status`:
+
+```sh
+iptables -w -t nat -S POSTROUTING | grep -q "^-A POSTROUTING -o $w -j MASQUERADE" \
+  || ensure_top nat POSTROUTING 1 -s $net -o $w -j MASQUERADE
+```
+
+`iptables -C ... -j MASQUERADE` cannot be used for the test: it does not match a rule that carries
+`--random`, so the check must read `-S`.
+
+**Verified on R4 (2026-12-12, after re-apply).** `dmesg | grep -c nf_nat_setup_info` = **0**,
+`offload.sh status` → `routing: ok`, client `offloaded`, uptime > 2 h with no reset, and the Jio WAN
+measured 5.28 MB/s (**≈42 Mbit/s** down, 5 MB upload ≈23 Mbit/s, ping ≈20 ms). Before the fix the
+same unit reset every 10–20 min.
+
 ## Not changed (known limits)
 
-- Upload defaults to the CPU. R1 has an [optional IPv4 trial](UL-OFFLOAD.md). IPv6 is not offloaded.
+- Upload defaults to the CPU until the [IPv4 LAN test](UL-OFFLOAD.md) passes. IPv6 is not offloaded.
 - The pump is still a 5 kHz kernel thread (`PLAN.md` phase 3).
 - A **source**/**inferred** cause becomes **proven** only after a device test. The IPACM route check in particular depends on the `ip4_rt` dump format, which was confirmed on R4 only. On R1, if the dump can't be read, the daemon falls back to the byte counter.
 

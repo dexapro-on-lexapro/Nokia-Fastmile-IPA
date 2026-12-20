@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
-# IPA download offload and optional R1 upload trial for the Airtel/Nokia AOD311NK.
+# IPA downloads and persistent, LAN-tested IPv4 uploads for the Airtel/Nokia AOD311NK.
 #
 #   ssh root@192.168.0.1 sh -s -- --check < install.sh
 #   ssh root@192.168.0.1 sh -s < install.sh
@@ -166,9 +166,20 @@ stop_old() {  # stop the running daemon WITHOUT reverting: the new one takes the
               # so an SSH session through the offloaded port survives an upgrade
   systemctl stop aod-offload 2>/dev/null || true
   systemctl stop offload-boot 2>/dev/null || true
+  if [ -f "$D/r1-upload-auto.sh" ]; then
+    systemctl stop r1-upload-auto 2>/dev/null || true
+  fi
   rm -f $D/ENABLED
   if [ -f /run/offload/upload ]; then
-    sh "$D/offload.sh" upload off || die "could not stop the running upload trial"
+    if [ -f "$D/offload.sh" ] && grep -q '^UL_AUTO=' "$D/offload.sh"; then
+      sh "$D/offload.sh" upload-stop || die "could not stop the running upload"
+    elif [ -f "$D/offload.sh" ]; then
+      sh "$D/offload.sh" upload off || die "could not stop the running upload"
+    elif [ -f "$D/r1-upload-auto.sh" ]; then
+      sh "$D/r1-upload-auto.sh" stop || die "could not stop legacy R1 upload"
+    else
+      die "unrecognized upload service; stop it before installing"
+    fi
   fi
 }
 
@@ -227,10 +238,10 @@ echo "aod311nk-offload installer"
 KV=$(uname -r)
 DEF_PUMP=1
 case "$KV" in
-  5.4.265) PROFILE=r1; DEF_PORTS="1";   UNITS="ipacm"; KO_SUM=$SUM_265 ;;
-  5.4.268) PROFILE=r3; DEF_PORTS="1 2"; UNITS="ipacm nokia-app"; KO_SUM=$SUM_268 ;;
-  5.4.281) PROFILE=r4; DEF_PORTS="1 2"; UNITS="ipacm nokia-app"; KO_SUM=$SUM_281 ;;
-  5.4.289) PROFILE=r7; DEF_PORTS="1 2"; UNITS="ipacm nokia-app"; DEF_PUMP=0 ;;
+  5.4.265) PROFILE=r1; DEF_PORTS="1";   UNITS="ipacm"; KO_SUM=$SUM_265; UL_SUM=$SUM_UPLOAD_R1 ;;
+  5.4.268) PROFILE=r3; DEF_PORTS="1 2"; UNITS="ipacm nokia-app"; KO_SUM=$SUM_268; UL_SUM=$SUM_UPLOAD_R3 ;;
+  5.4.281) PROFILE=r4; DEF_PORTS="1 2"; UNITS="ipacm nokia-app"; KO_SUM=$SUM_281; UL_SUM=$SUM_UPLOAD_R4 ;;
+  5.4.289) PROFILE=r7; DEF_PORTS="1 2"; UNITS="ipacm nokia-app"; DEF_PUMP=0; UL_SUM=$SUM_UPLOAD_R7 ;;
   *) die "kernel $KV is not a known AOD311NK firmware (R1 5.4.265, R3 5.4.268, R4 5.4.281, R7 5.4.289)" ;;
 esac
 
@@ -273,9 +284,9 @@ case "$PROFILE:$PUMP" in
   r7:1) die "R7 supports offload without the pump; use --no-pump" ;;
   r1:0|r3:0) die "--no-pump is supported on R4 and R7" ;;
 esac
+[ "$(echo QUJD | b64d 2>/dev/null)" = ABC ] || die "no base64 decoder on this router"
 if [ "$PUMP" = 1 ]; then
   command -v insmod >/dev/null 2>&1 || die "'insmod' not found on this router"
-  [ "$(echo QUJD | b64d 2>/dev/null)" = ABC ] || die "no base64 decoder on this router"
   awk '$3 == "db_tx" {f = 1} END {exit !f}' /proc/kallsyms 2>/dev/null || die "r8168 db_tx symbol not found; pump unsupported"
 fi
 if [ "$PROFILE" = r7 ]; then
@@ -300,17 +311,30 @@ case "$BOOT_HOOK" in
   manual) say "startup:    manual after reboot (stock startup entry unavailable or already in use)" ;;
 esac
 
+UL_KO=aod_ipaseq-$PROFILE.ko
+# Retain the verified WAN type across upgrades. Only the older R1 service
+# used an empty UPLOAD_AUTO flag, on the documented XLAT connection.
+UL_AUTO=$(cat "$D/UPLOAD_AUTO" 2>/dev/null || true)
+if [ "$PROFILE" = r1 ] && [ -f "$D/r1-upload-auto.sh" ] && [ -f "$D/UPLOAD_AUTO" ] && [ ! -s "$D/UPLOAD_AUTO" ]; then
+  UL_AUTO="r1 xlat"
+fi
+case "$UL_AUTO" in "$PROFILE xlat"|"$PROFILE native") ;; *) UL_AUTO= ;; esac
+if [ "$BOOT_HOOK" = manual ]; then
+  say "upload:     unavailable without automatic startup"
+elif [ -n "$UL_AUTO" ]; then
+  say "upload:     persistent ($UL_AUTO); waits for IPACM checks"
+else
+  say "upload:     run mac/test-upload.sh once from the LAN to enable persistence"
+fi
+
 if [ "$CHECK" = 1 ]; then
   payload_offload | verify_digest "$SUM_OFFLOAD" offload.sh
   if [ "$PUMP" = 1 ]; then
     payload_ko_"$PROFILE" | b64d | verify_digest "$KO_SUM" aod_dbpump.ko
     payload_ko_"$PROFILE" | b64d | verify_module_release
   fi
-  if [ "$PROFILE" = r1 ]; then
-    payload_upload_r1 | b64d | verify_digest "$SUM_UPLOAD_R1" aod_ipaseq-r1.ko
-    payload_upload_r1 | b64d | verify_module_release
-    say "upload:     optional R1 trial, off until started from the LAN"
-  fi
+  payload_upload_"$PROFILE" | b64d | verify_digest "$UL_SUM" "$UL_KO"
+  payload_upload_"$PROFILE" | b64d | verify_module_release
   say "preflight passed; verified install payloads"
   exit 0
 fi
@@ -327,11 +351,9 @@ if [ "$PUMP" = 1 ]; then
   verify_module_release < "$T/aod_dbpump.ko"
 fi
 
-if [ "$PROFILE" = r1 ]; then
-  payload_upload_r1 | b64d > "$T/aod_ipaseq-r1.ko"
-  verify_digest "$SUM_UPLOAD_R1" aod_ipaseq-r1.ko < "$T/aod_ipaseq-r1.ko"
-  verify_module_release < "$T/aod_ipaseq-r1.ko"
-fi
+payload_upload_"$PROFILE" | b64d > "$T/$UL_KO"
+verify_digest "$UL_SUM" "$UL_KO" < "$T/$UL_KO"
+verify_module_release < "$T/$UL_KO"
 
 # ---------- install ----------
 stop_old
@@ -345,14 +367,16 @@ mkdir -p $D
 mv $T/offload.sh $D/offload.sh.new && mv $D/offload.sh.new $D/offload.sh
 if [ $PUMP = 1 ]; then mv $T/aod_dbpump.ko $D/aod_dbpump.ko.new && mv $D/aod_dbpump.ko.new $D/aod_dbpump.ko
 else rm -f $D/aod_dbpump.ko; fi
-if [ "$PROFILE" = r1 ]; then
-  mv "$T/aod_ipaseq-r1.ko" "$D/aod_ipaseq-r1.ko.new" && mv "$D/aod_ipaseq-r1.ko.new" "$D/aod_ipaseq-r1.ko"
+mv "$T/$UL_KO" "$D/$UL_KO.new" && mv "$D/$UL_KO.new" "$D/$UL_KO"
+if [ -n "$UL_AUTO" ]; then
+  echo "$UL_AUTO" > "$D/UPLOAD_AUTO.new" && mv "$D/UPLOAD_AUTO.new" "$D/UPLOAD_AUTO"
 else
-  rm -f "$D/aod_ipaseq-r1.ko"
+  rm -f "$D/UPLOAD_AUTO"
 fi
 cat > $D/offload.conf.new <<EOF
 # aod311nk-offload settings (written by install.sh $(date '+%F %T'); edit, then: offload.sh off; offload.sh on)
 PROFILE=$PROFILE
+BOOT_HOOK=$BOOT_HOOK
 LAN_PORTS="$PORTS"
 PUMP=$PUMP
 PUMP_PERIOD_US=200
@@ -402,13 +426,13 @@ EOF
 payload_offload() { cat <<'AOD_PAYLOAD_EOF'
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0
-# aod311nk-offload: IPA downloads on R1/R3/R4/R7 and an optional R1 upload trial.
+# aod311nk-offload: IPA downloads and persistent IPv4 uploads on R1/R3/R4/R7.
 # Installed to /systemrw/offload by install.sh. One script does all of the runtime work:
 #
 #   offload.sh status            what is on, each LAN client's offload state, recent log
 #   offload.sh on | off          enable (applies within about a minute) / disable (reverts within 20 s)
 #   offload.sh relearn [IP ...]  make IPACM pick up LAN clients again (this replaces replugging the cable)
-#   offload.sh upload off        stop the R1 upload trial (see mac/test-upload.sh)
+#   offload.sh upload off        stop uploads and forget LAN confirmation (see mac/test-upload.sh)
 #   offload.sh log               follow the log
 #   offload.sh boot              start the daemon as a systemd unit (ipacm.service runs this at boot)
 #   offload.sh daemon            the daemon itself (started by "boot"; do not run it by hand)
@@ -426,6 +450,7 @@ EOGRE_ENABLE=$EOGRE_CONFIG.Tunnel.1.Enable
 
 # Defaults; install.sh writes the per-device values to offload.conf.
 PROFILE=r4            # r1 | r3 | r4 | r7
+BOOT_HOOK=manual
 LAN_PORTS="1 2"       # RTL8367C LAN ports (R1: 1, R3/R4/R7: 1 2)
 PUMP=1                # load aod_dbpump.ko (optional on R4; off on R7)
 PUMP_PERIOD_US=200
@@ -575,16 +600,65 @@ restore_eogre() {
   fi
 }
 
-# ---------- R1 uplink ----------
+# ---------- IPv4 uplink ----------
 # Wait for IPACM's own rules. Never bounce eth0, edit ipa_config.txt or
 # install a catch-all rule to force traffic through a modem route.
 UP=/sys/module/aod_ipaseq/parameters
 UL_STATE=$R/upload
+UL_AUTO=$D/UPLOAD_AUTO
 ul_error() { echo "upload: $*" >&2; log "upload: $*"; return 1; }
+
+# R7 has no vendor build config in the tree. Compare a stock ARM ELF32
+# module's vermagic, .gnu.linkonce.this_module size and init/exit relocation
+# offsets with fix_this_module.sh before allowing any load. No readelf needed.
+ul_stock_abi() {
+  local ko=$1 header shoff count names offsets name rel
+  [ -r "$ko" ] || return 1
+  LC_ALL=C tr -cs ' -~' '\n' < "$ko" | grep -qxF "vermagic=$(uname -r) preempt mod_unload ARMv7 p2v8 " || return 1
+  header=$(od -An -v -tu4 -N52 "$ko") || return 1
+  set -- $header
+  [ "$#" = 13 ] && [ "$1" = 1179403647 ] && [ "$(( $2 & 65535 ))" = 257 ] &&
+    [ "$5" = 2621441 ] && [ "$(( ${12} >> 16 ))" = 40 ] || return 1
+  shoff=$9; count=$(( ${13} & 65535 )); names=$(( ${13} >> 16 ))
+  [ "$count" -gt "$names" ] && [ "$count" -lt 4096 ] || return 1
+  offsets=$(od -An -v -tu4 -j "$shoff" -N "$((40 * count))" "$ko" | awk -v names="$names" '
+    { for (i=1;i<=NF;i++) a[n++]=$i }
+    END {
+      for (i=0;i<n;i+=10) {
+        if (a[i+1]!=9 || a[i+5]!=16 || a[i+9]!=8) continue
+        t=10*a[i+7]
+        if (a[t+1]==1 && a[t+5]==576) print a[10*names+4]+a[t], a[i+4]
+      }
+    }')
+  while read -r name rel; do
+    [ -n "$rel" ] || continue
+    [ "$(dd if="$ko" bs=1 skip="$name" count=25 2>/dev/null)" = .gnu.linkonce.this_module ] || continue
+    set -- $(od -An -v -tu4 -j "$rel" -N16 "$ko")
+    [ "$#" = 4 ] && [ "$1" = 244 ] && [ "$3" = 512 ] &&
+      [ "$(($2 & 255))" = 2 ] && [ "$(($4 & 255))" = 2 ] && return 0
+  done <<EOF
+$offsets
+EOF
+  return 1
+}
 
 ul_platform() {
   local node s
-  [ "$PROFILE" = r1 ] && [ "$(uname -r)" = 5.4.265 ] || return 1
+  case "$PROFILE:$(uname -r)" in
+    r1:5.4.265|r3:5.4.268|r4:5.4.281) ;;
+    r7:5.4.289)
+      if [ -r /usr/lib/modules/5.4.289/extra/rmnet_core.ko ]; then
+        node=/usr/lib/modules/5.4.289/extra/rmnet_core.ko
+      elif [ -r /lib/modules/5.4.289/extra/rmnet_core.ko ]; then
+        node=/lib/modules/5.4.289/extra/rmnet_core.ko
+      else
+        node=/usr/lib/modules/5.4.289/kernel/techpack/data-eth/drivers/r8168_ioss/r8168_ioss.ko
+      fi
+      ul_stock_abi "$node" || { ul_error "cannot verify stock R7 module layout"; return 1; } ;;
+    *) return 1 ;;
+  esac
+  [ "$BOOT_HOOK" != manual ] || { ul_error "persistent startup is unavailable"; return 1; }
+  command -v insmod >/dev/null && command -v rmmod >/dev/null || return 1
   set -- /proc/device-tree/soc/qcom,ipa@*
   [ "$#" = 1 ] && [ -d "$1" ] || return 1
   node=$1
@@ -649,6 +723,10 @@ ul_wan() {
   [ -n "$addr" ] && echo "$w $addr"
 }
 
+ul_scope() {
+  case "$1" in 192.0.0.*) echo "$PROFILE xlat" ;; *) echo "$PROFILE native" ;; esac
+}
+
 ul_bytes() {
   # This rule sees Linux forwarding, including traffic from other clients.
   iptables -w -L FORWARD -v -x -n | awk -v l="$LAN_IF" -v w="$1" -v net="$(lan_net)" '
@@ -682,31 +760,41 @@ ul_ready() {
 }
 
 ul_trial() {
-  local wan w addr mux bytes tx nat
-  ul_platform || { ul_error "requires R1 5.4.265 with IPA v5.0 and exported clock functions"; return 1; }
+  local wan w addr mux bytes tx nat candidates client ip routes mode=${2:-trial}
   [ ! -d "$UP" ] || { ul_error "aod_ipaseq already loaded"; return 1; }
   ul_ready || { ul_error "wait for a healthy download path with EoGRE down"; return 1; }
-  clients | awk -v ip="$1" '$2==ip {ok=1} END {exit !ok}' ||
-    { ul_error "client $1 is not on the untagged LAN"; return 1; }
+  candidates=$(clients | awk -v ip="$1" -v mode="$mode" 'mode=="auto" || $2==ip {print $2}')
+  [ -n "$candidates" ] || { ul_error "waiting for an untagged LAN client"; return 1; }
+  ul_platform || { ul_error "check firmware, automatic startup, module tools and IPA v5.0 clock exports"; return 1; }
   wan=$(ul_wan) || { ul_error "no IPv4 rmnet WAN"; return 1; }
   w=${wan% *}; addr=${wan#* }
+  if [ "$mode" = auto ]; then
+    [ "$(cat "$UL_AUTO")" = "$(ul_scope "$addr")" ] ||
+      { ul_error "WAN type or firmware changed; repeat the LAN test"; return 1; }
+  fi
   # Some R1 builds lack a readable route dump. A hardware NAT entry
   # with this client's private IP also demonstrates IPACM admission.
   nat=$(ul_dump ip4_nat | grep -E 'PDN [0-9]+: ip=|Private_IP=')
   mux=$(printf '%s\n' "$nat" | ul_pdn_mux "$addr") || { ul_error "no unique IPA NAT mux for $addr"; return 1; }
-  printf '%s\n' "$nat" | grep -qF "Private_IP=$1 " || ipacm_routes | grep -qxF "$1" ||
-    { ul_error "IPACM has no NAT entry or download route for $1"; return 1; }
+  routes=$(ipacm_routes) || routes=
+  client=
+  for ip in $candidates; do
+    if printf '%s\n' "$nat" | grep -qF "Private_IP=$ip " || printf '%s\n' "$routes" | grep -qxF "$ip"; then
+      client=$ip; break
+    fi
+  done
+  [ -n "$client" ] || { ul_error "waiting for IPACM client NAT or download route"; return 1; }
   ul_dump ip4_flt | ul_filters "$mux" "$addr" || { ul_error "missing or mismatched ep8 SRC_NAT rules for $addr mux=$mux"; return 1; }
   bytes=$(ul_bytes "$w") && tx=$(cat "/sys/class/net/$w/statistics/tx_bytes") ||
     { ul_error "missing upload counters"; return 1; }
   [ "$wan" = "$(ul_wan)" ] || return 1
-  echo "$wan $mux $bytes $tx $1" > "$UL_STATE" || return 1
-  if ! insmod "$D/aod_ipaseq-r1.ko" ipa_reg_pa=0x3f40000 ep=8 mux_id="$mux" deadman_s=120 reassert=0; then
+  echo "$wan $mux $bytes $tx $client $mode" > "$UL_STATE" || return 1
+  if ! insmod "$D/aod_ipaseq-$PROFILE.ko" ipa_reg_pa=0x3f40000 ep=8 mux_id="$mux" deadman_s=120 reassert=0; then
     rm -f "$UL_STATE"; ul_error "module refused ep8, see dmesg"; return 1
   fi
   ul_active "$mux" || { ul_stop "readback failed"; return 1; }
-  log "upload: 120s trial on $wan mux=$mux"
-  echo "Upload trial active for 120 seconds. Test from an untagged LAN client."
+  log "upload: $mode on $wan mux=$mux (120s timeout)"
+  if [ "$mode" = trial ]; then echo "Upload trial active for 120 seconds. Test from an untagged LAN client."; fi
 }
 
 ul_check() {
@@ -716,10 +804,19 @@ ul_check() {
     [ "$(master eth0)" = "$LAN_IF" ] && systemctl is-active -q ipacm && ! eogre_tap_up
 }
 
+ul_validate() {
+  ul_ready && [ "$(ul_dump ip4_nat | ul_pdn_mux "$1")" = "$2" ] &&
+    ul_dump ip4_flt | ul_filters "$2" "$1" && ul_check
+}
+
+ul_keep() {
+  ul_validate "$1" "$2" && echo Y > "$UP/confirm" && [ "$(cat "$UP/confirm")" = Y ] && ul_check
+}
+
 ul_confirm() {
-  local w addr mux bytes tx end sent client
+  local w addr mux bytes tx end sent client mode
   [ -f "$UL_STATE" ] && ul_check && ul_ready || return 1
-  read -r w addr mux bytes tx client < "$UL_STATE" && [ "$client" = "$1" ] || return 1
+  read -r w addr mux bytes tx client mode < "$UL_STATE" && [ "$mode" = trial ] && [ "$client" = "$1" ] || return 1
   [ "$(cat "$UP/confirm")" = N ] || return 1
   end=$(ul_bytes "$w") && sent=$(cat "/sys/class/net/$w/statistics/tx_bytes") || return 1
   # Caller has completed an 8 MiB HTTP POST from the LAN. Reject resets
@@ -729,27 +826,54 @@ ul_confirm() {
     printf "CPU upload bytes: FORWARD %.0f, WAN TX %.0f\n",b-a,y-x
     exit !(b>=a && y>=x && b-a<838861 && y-x<838861)
   }' || return 1
-  [ "$(ul_dump ip4_nat | ul_pdn_mux "$addr")" = "$mux" ] &&
-    ul_dump ip4_flt | ul_filters "$mux" "$addr" && ul_check || return 1
-  echo Y > "$UP/confirm" && [ "$(cat "$UP/confirm")" = Y ] && ul_check || return 1
-  log "upload: confirmed on $w mux=$mux"
-  echo "Upload enabled for this connection."
+  ul_keep "$addr" "$mux" || return 1
+  ul_scope "$addr" > "$UL_AUTO.new" && mv "$UL_AUTO.new" "$UL_AUTO" && sync || return 1
+  log "upload: LAN test passed on $w mux=$mux; persistent upload enabled"
+  echo "Upload enabled. The daemon will restore it after reboot or WAN reconnect."
 }
 
+# Every five seconds check the live path. Only a previously verified setup
+# can start an automatic trial, and only that trial can be kept by the daemon.
+# Never reuse the saved interface, address, mux or client on a fresh attach.
 ul_watch() {
-  [ -f "$UL_STATE" ] || return 0
-  ul_check || ul_stop "trial expired or uplink changed"
+  local w addr mux bytes tx client mode
+  if [ ! -f "$UL_STATE" ]; then
+    if [ "${1:-}" = deep ] && [ -f "$UL_AUTO" ] && [ ! -d "$UP" ] && [ "$BOOT_HOOK" != manual ]; then
+      ul_trial "" auto
+    fi
+    return 0
+  fi
+  if ! ul_check || ! read -r w addr mux bytes tx client mode < "$UL_STATE"; then
+    ul_stop "trial expired or uplink changed"; return
+  fi
+  if [ "$(cat "$UP/confirm")" = N ] && [ "$mode" = trial ]; then return 0; fi
+  if [ ! -f "$UL_AUTO" ] || [ "$(cat "$UL_AUTO")" != "$(ul_scope "$addr")" ]; then
+    ul_stop "persistent setting removed or changed"
+  elif [ "$(cat "$UP/confirm")" = N ]; then
+    if [ "$mode" = auto ] && clients | awk -v ip="$client" '$2==ip {ok=1} END {exit !ok}' &&
+        ul_keep "$addr" "$mux"; then
+      log "upload: restored on $w mux=$mux after IPACM checks"
+    else
+      ul_stop "configuration changed during restore"
+    fi
+  elif [ "${1:-}" = deep ]; then
+    ul_validate "$addr" "$mux" || ul_stop "IPACM, EoGRE or forwarding changed"
+  fi
 }
 
 upload() {
   case "$1" in
-    off) ul_stop requested ;;
+    off)
+      rm -f "$UL_AUTO" "$UL_AUTO.new" && sync || return 1
+      ul_stop requested ;;
     bytes)
-      ul_platform || { ul_error "requires R1 5.4.265 with IPA v5.0 and exported clock functions"; return 1; }
+      ul_platform || { ul_error "check firmware, automatic startup, module tools and IPA v5.0 clock exports"; return 1; }
+      [ ! -f "$UL_AUTO" ] || { ul_error "persistent upload already selected; run 'offload.sh upload off' before retesting"; return 1; }
       [ ! -d "$UP" ] || { ul_error "aod_ipaseq is already loaded"; return 1; }
       ul_bytes "$(wan_if)" || ul_error "no active download setup or forwarding counter" ;;
-    trial) ul_trial "$2" ;;
+    trial) [ ! -f "$UL_AUTO" ] && ul_trial "$2" ;;
     confirm)
+      [ ! -f "$UL_AUTO" ] || return 1
       if [ "$3" != 8388608 ] || ! ul_confirm "$2"; then
         ul_stop "upload test failed" || return 1
         ul_error "could not verify upload, leaving it on the CPU"
@@ -759,14 +883,16 @@ upload() {
 }
 
 ul_status() {
-  local state
-  [ "$PROFILE" = r1 ] || return 0
-  if [ ! -f "$UL_STATE" ]; then
+  local state persist=off
+  [ ! -f "$UL_AUTO" ] || persist=$(cat "$UL_AUTO")
+  if [ "$BOOT_HOOK" = manual ]; then state="CPU (automatic startup unavailable)"
+  elif [ ! -f "$UL_STATE" ]; then
     if [ -d "$UP" ]; then state="unmanaged aod_ipaseq"; else state="CPU (trial available)"; fi
+    if [ -f "$UL_AUTO" ] && [ ! -d "$UP" ]; then state="CPU (waiting for daemon and eligible IPACM path)"; fi
   elif ! ul_check; then state="expired or changed, reverting"
-  elif [ "$(cat "$UP/confirm")" = Y ]; then state="confirmed for this connection"
+  elif [ "$(cat "$UP/confirm")" = Y ]; then state="endpoint configured, mux=$(cat "$UP/mux_id")"
   else state="trial (120 s timeout)"; fi
-  echo "upload:   $state"
+  echo "upload:   $state; persistence=$persist"
 }
 
 # ---------- apply ----------
@@ -867,7 +993,9 @@ apply() {
     echo $w > $R/wan
     ensure_top filter FORWARD 1 -s $net -i $LAN_IF -o $w -j ACCEPT
     ensure_top filter FORWARD 2 -i $w -o $LAN_IF -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-    ensure_top nat POSTROUTING 1 -s $net -o $w -j MASQUERADE
+    # The vendor already installs "-o <wan> -j MASQUERADE". A second NAT target in the same
+    # (non-terminating) chain runs nf_nat_setup_info twice per packet: WARN flood, possible drops.
+    iptables -w -t nat -S POSTROUTING | grep -q "^-A POSTROUTING -o $w -j MASQUERADE" || ensure_top nat POSTROUTING 1 -s $net -o $w -j MASQUERADE
     [ -z "$q" ] && iptables -w -t nat -D POSTROUTING -s $net -o $w -j MASQUERADE --random 2>/dev/null   # older scripts' rule
     [ -f $R/no_mss ] || ensure_top mangle FORWARD 1 -i $LAN_IF -o $w -p tcp -m tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu \
       || { touch $R/no_mss; log "note: TCPMSS target unavailable; MSS clamp skipped"; }
@@ -1044,6 +1172,11 @@ rescue_sshd() {
 
 # ---------- daemon ----------
 daemon() {
+  # A confirmed module has no kernel timeout. Never leave it running
+  # without the WAN watcher on a service stop or a failed startup.
+  trap 'if [ -f "$UL_STATE" ]; then locked ul_stop "daemon exited"; fi' EXIT
+  trap 'exit 0' HUP INT TERM
+  if [ -f "$UL_STATE" ]; then locked ul_stop "daemon restarted" || return 1; fi
   rotate_log
   log "daemon start (pid $$, uptime $(uptime_s)s, profile $PROFILE, kernel $(uname -r))"
   rescue_sshd
@@ -1081,7 +1214,9 @@ daemon() {
     sleep 5; tick=$((tick + 1)); now=$(uptime_s)
     locked enable_forwarding "$(wan_if)"
 
-    if [ -f "$UL_STATE" ]; then
+    if [ $((tick % 4)) = 0 ] && [ -f "$UL_AUTO" ]; then
+      locked ul_watch deep
+    elif [ -f "$UL_STATE" ]; then
       locked ul_watch
     fi
     # New client (or a known MAC with a new IP) on the untagged port -> relearn it once, then check
@@ -1176,7 +1311,7 @@ status() {
     ok=1
     iptables -w -C FORWARD -s $net -i $LAN_IF -o $w -j ACCEPT 2>/dev/null || ok=0
     iptables -w -C FORWARD -i $w -o $LAN_IF -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || ok=0
-    iptables -w -t nat -C POSTROUTING -s $net -o $w -j MASQUERADE 2>/dev/null || ok=0
+    { iptables -w -t nat -C POSTROUTING -s $net -o $w -j MASQUERADE 2>/dev/null || iptables -w -t nat -S POSTROUTING | grep -q "^-A POSTROUTING -o $w -j MASQUERADE"; } || ok=0
     echo "routing:  $([ $ok = 1 ] && echo ok || echo 'MISSING (no internet for LAN clients)')"
   fi
   sw="0x7aa=$(reg 1962)"; for p in $LAN_PORTS; do sw="$sw p$p=$(reg $((0x0e + 0x20 * p)))"; done
@@ -1219,6 +1354,7 @@ case "$1" in
     if systemctl is-active -q $UNIT; then echo "disabled; the daemon reverts within 20 s"
     else locked revert && echo "disabled and reverted"; fi ;;
   upload)  shift; locked upload "$@" ;;
+  upload-stop) locked ul_stop upgrade ;;
   apply)   locked activate_offload ;;
   revert)  locked revert $2 ;;
   eogre-restore) locked restore_eogre ;;  # used by the installer before uninstalling
@@ -1227,6 +1363,693 @@ case "$1" in
   log)     tail -n 30 -f $LOG ;;
   *) sed -n '3,14p' $0; exit 2 ;;
 esac
+AOD_PAYLOAD_EOF
+}
+
+payload_upload_r3() { cat <<'AOD_PAYLOAD_EOF'
+f0VMRgEBAQAAAAAAAAAAAAEAKAABAAAAAAAAAAAAAAB0LAAAAAAABTQAAAAAACgAJAAjAAQAAAAU
+AAAAAwAAAEdOVQBGOiCg6wkR+NOM5bkAgY0w2bIDugYAAAABAAAAAAEAAExpbnV4AAAAAAAAAHQA
+n+V0MJ/lABCQ5QAgk+WCM6DhgiOB4AEqguI8IILiACCS5QQggOVBLYPiNCCC4gIggeAAIJLlCCCA
+5QEqg+IcIILiAiCB4AAgkuUMIIDlASqD4gwgguICIIHgACCS5QE6g+IQIIDlEDCD4gMQgeAAMJHl
+FDCA5R7/L+EAAAAAAAAAADggn+UQMJLlAzAD4gEAU+MIAAAaFACS5c8EwOP/CMDj/wzA44AAwOMO
+AEDiEA9v4aACoOEe/y/hAACg4x7/L+EAAAAAUBCf5VAwn+UEIJHlBDCT5QMAUuENAAAaCDCR5QAA
+U+MKAAAaEEAt6eP//+sAAFDjEIC9CAwwkeUYIJHl/zgD4gIIU+EBAKADAACgExCAvegAAKDjHv8v
+4QAAAAAAAAAAzDCf5QTgLeXIIJ/lGACT5QAAUOMSAAAKHBCT5QDIoOH/6AHiAAhe4Q0AAAoA4JLl
+/xjB4wwQgeEcAAHjAMCT5Y7jgOAOwIzgABCM5U7wf/UAEJLlgQOA4AAQk+UAEIHgABCR5QBQkug8
+EAHjAACT5YzDgeAMAIDgAOCA5U7wf/UA4JLlAACT5Y4TgeCOw6DhARCA4AAQkeV0EAHjAcCM4AwA
+gOAAwKDjAMCA5U7wf/UAIJLlghOB4AAgk+UBIILgACCS5SAgk+UBIILiICCD5QTwneQAAAAAAAAA
+ACghn+V0AAHjMEAt6SAxn+UAEJLlgQOA4AAQk+UAEIHgGACT5QAAUOMzAAAKAACR5QAAUOMwAAAK
+ABCS5TwAAeOBA4DgABCT5QAQgeAAEJHlBACS5QEAUOEMAAAaAMCS5TwQAeMAAJPlKOCT5YzDgeAM
+AIDgAOCA5U7wf/UAAJLlgBOB4AAAk+UBEIDgABCR5RgQk+UAAFHjMIC9CBzgk+UBWKDh/+gO4gEI
+XuEwgL0IABCS5RwAAeMAwJPlgROA4AHAjOAAEJzl/0gB4gQAVeEwgL0Y/xjB4w4QgeEAEIzlTvB/
+9QAgkuUAMJPlggOA4AAwg+AAMJPlMIC96CQAk+UAAIHlTvB/9QAQkuV0AAHjgQOA4AAQk+UAEIHg
+ABCR5RgQk+UAAFHjy///CsH//+oAAAAAAAAAAAAAn+X+///qCAAAAHBALekcQZ/lHGGf5f7//+sA
+AFDjAQAACgAAoONwgL3o+g+g4/7//+v+///rAABQ4/X//xosMNTlAABT4/L//xotMNTlAABT4+//
+/xoGAKDh/v//6xf//+sYMJTlAABT4woAAApF///rAABQ4wcAABqR///rD///67AAn+UBMKDjLDDE
+5f7//+vZ///r3v//6pxQn+UYMJXlAABT4xMAAAouINTlAABS4xAAABqEIJ/lZBCg45EDA+AAIJLl
+AjBD4DAglOUCAHPhCAAAWnr//+v4/v/rATCg4xgQleUsMMTlVACf5dQgxOH+///r5f//6hww1eUA
+AFPj4v//CgQw1OUXAFPj3///GjT//+vp/v/rNBCU5SQAn+UBEIHiNBCE5f7//+vX///qAAAAAAgA
+AAAAAAAAAAAAAAAAAAA1AAAAhQAAADdALelQQp/lUFKf5TgAlOUAIJXlAABQ4wQAAApQMOvnAABT
+4wEAABoeAFLjBQAAmgAQoOEoAp/l/v//6xUA4OMM0I3iMIC96AQQleX/AFHjADCgkwEwoIMXAFHj
+ATCDAwAAU+MCAAAK+AGf5f7//+vx///qGDCU5QAAU+MPAAAK/gBT4wgAUpMBIKATACCgA/0HUOMB
+IIITBABR4wEgghMAAFLj5P//GhgwleUAAFPj4f//Ci4w1OUAAFPj3v//GgIaoOP+///rAABQ4wAA
+hOULAOAD2f//CowBn+X+///r/v//6wgwlOUMEJTlBCCU5RAAlOUkMITlHBCE5SgghOUEAI3lABCN
+5WABn+UAEJXl/v//6y0w1OUAAFPjBAAACv7//+tIAZ/l/v//6wAAoOPC///qKDDU5RcAU+MEAAAa
+JDCU5Swhn+VTMPDnAgBT4QkAAAr+///rAACU5f7//+skMJTlKCCU5QAQleUIAZ/l/v//6xIA4OOw
+///qGDCU5QAAU+MKAAAK/v//6wAAUOMHAAAaECCU5RQQlOXcAJ/l/v//6/7//+sAAJTl/v//6+//
+/+r+///r/v//6xgwlOUAAFPjCAAACv7//+sAAFDjBQAAGv7//+v+///rAACU5f7//+sEAODjlP//
+6v7//+sYMJXlBgCU6YQAn+X+///rgDCf5YAAn+UAIODjABCg4wAwk+UwMITlcDCf5f7//+sAUKDh
+AQpw4wgAAJo8AITlNACf5f7//+v+///r/v//6wAAlOX+///rPACU5Xv//+r+///rPFCE5bP//+oA
+AAAAAAAAAMMAAADtAAAACAAAAA0BAABOAQAAHwABAHUBAADCAQAA/gEAAAAAAAAAAAAATQIAABBA
+LelQQJ/lPACU5QAAUOMAAAAK/v//6y0w1OUAAFPjCgAAGiww1OUAAFPjBwAAGigAn+X+///r/v//
+6/7//+v+///rGACf5QYAlOn+///rAACU5RBAvej+///qAAAAAAgAAABYAgAAAAAAAAAAAACwsLCA
+hAAAALCwsIDIAAAAsLCogCgBAACwAISABAIAALCwqYA8AwAAsLCwgEgDAACwsKqAATRhb2RfaXBh
+c2VxOiBlbmRwb2ludCBjaGFuZ2VkLCBlbmRpbmcgdXBsaW5rIHRyaWFsCgABNGFvZF9pcGFzZXE6
+IGRlYWQtbWFuIGV4cGlyZWQgKG5vIGNvbmZpcm0gaW4gJXVzKTogcmVzdG9yZWQgc2VxPTB4JXgg
+dWNwPTB4JXgKAAE2YW9kX2lwYXNlcTogcGlwZSByZS1wcm9ncmFtbWVkIGJ5IGRyaXZlcjsgcmUt
+YXBwbGllZCAoIyV1KQoAATNhb2RfaXBhc2VxOiBiYWQgaXBhX3JlZ19wYT0lbHggLyBlcD0ldQoA
+ATNhb2RfaXBhc2VxOiBiYWQgbmV3X3NlcSAweCV4CgABNmFvZF9pcGFzZXE6IGVwJXUgc2VxPTB4
+JXggdWNwX2NmZz0weCV4IGhkcl9tZXRhPTB4JXggbmF0PTB4JXgKAAE2YW9kX2lwYXNlcTogZHJ5
+cnVuLCBub3RoaW5nIHdyaXR0ZW4KAAEzYW9kX2lwYXNlcTogZXAldSBpcyBub3QgaW4gdGhlIEVv
+R1JFIHN0YXRlIChzZXEgMHgleCwgdWNwIDB4JXgpOyByZWZ1c2luZwoAATNhb2RfaXBhc2VxOiBl
+eHBlY3RlZCB1bnRhZ2dlZCBzb3VyY2UgTkFUIChoZHI9JXggbmF0PSV4KQoAATZhb2RfaXBhc2Vx
+OiBpbnN0YWxsZWQgc2VxPTB4JXggdWNwX2NmZz0weCV4IChkZWFkLW1hbiAldXMgdW5sZXNzIGNv
+bmZpcm09WSkKAGFvZF9pcGFzZXEAATZhb2RfaXBhc2VxOiB1bmxvYWRlZCwgcmVzdG9yZWQgc2Vx
+PTB4JXggdWNwX2NmZz0weCV4CgBBT0RfSVBBU0VRAC93L2FvZF9pcGFzZXEuYwAAAAAAALCpAoAA
+AAAAsLCogHJldmVydGVkAHJlYXNzZXJ0cwBhcHBsaWVkAGN1cl9uYXQAY3VyX21ldGEAY3VyX3Vj
+cABjdXJfc2VxAG9yaWdfdWNwAG9yaWdfc2VxAGN1cl9oZHIAb3JpZ19tZXRhAGRyeXJ1bgByZWFz
+c2VydABjb25maXJtAGRlYWRtYW5fcwBuZXdfc2VxAGVwAGlwYV9yZWdfcGEAbXV4X2lkAGRlc2Ny
+aXB0aW9uPUFPRDMxMU5LOiBub3JtYWwgSVBBIHVwbGluayBzZXF1ZW5jZXIgb24gdGhlIFJUSyBl
+dGggcHJvZHVjZXIgKHVuZG8gRW9HUkUgVUNQKQBsaWNlbnNlPUdQTABwYXJtdHlwZT1yZXZlcnRl
+ZDpib29sAHBhcm10eXBlPXJlYXNzZXJ0czp1aW50AHBhcm10eXBlPWFwcGxpZWQ6dWludABwYXJt
+dHlwZT1jdXJfbmF0OnVpbnQAcGFybXR5cGU9Y3VyX21ldGE6dWludABwYXJtdHlwZT1jdXJfdWNw
+OnVpbnQAcGFybXR5cGU9Y3VyX3NlcTp1aW50AHBhcm10eXBlPW9yaWdfdWNwOnVpbnQAcGFybXR5
+cGU9b3JpZ19zZXE6dWludABwYXJtdHlwZT1jdXJfaGRyOnVpbnQAcGFybXR5cGU9b3JpZ19tZXRh
+OnVpbnQAcGFybT1kcnlydW46WSA9IG9ubHkgcmVhZCBhbmQgcmVwb3J0LCBuZXZlciB3cml0ZQBw
+YXJtdHlwZT1kcnlydW46Ym9vbABwYXJtPXJlYXNzZXJ0OlkgPSByZS1hcHBseSBpZiB0aGUgSVBB
+IGRyaXZlciByZS1wcm9ncmFtcyB0aGUgcGlwZQBwYXJtdHlwZT1yZWFzc2VydDpib29sAHBhcm09
+Y29uZmlybTpZID0ga2VlcCB0aGUgY2hhbmdlIChjYW5jZWxzIHRoZSBkZWFkLW1hbikAcGFybXR5
+cGU9Y29uZmlybTpib29sAHBhcm09ZGVhZG1hbl9zOkF1dG8tcmVzdG9yZSBhZnRlciB0aGlzIG1h
+bnkgc2Vjb25kcyB1bmxlc3MgY29uZmlybT1ZICgwID0gb2ZmKQBwYXJtdHlwZT1kZWFkbWFuX3M6
+dWludABwYXJtPW5ld19zZXE6U2VxdWVuY2VyIHRvIGluc3RhbGwgKGRlZmF1bHQgMHg0ID0gMk5E
+X1BLVF9QUk9DRVNTX1BBU1NfTk9fREVDX1VDUCkAcGFybXR5cGU9bmV3X3NlcTp1aW50AHBhcm09
+ZXA6SVBBIGVuZHBvaW50IG9mIFJUS19FVEhFUk5FVF9QUk9EIChkZWZhdWx0IDgpAHBhcm10eXBl
+PWVwOnVpbnQAcGFybT1pcGFfcmVnX3BhOlBoeXNpY2FsIElQQV9DRkcgYmFzZSA9IGlwYS1iYXNl
+ICsgcWNvbSxpcGEtY2ZnLW9mZnNldCAocmVxdWlyZWQpAHBhcm10eXBlPWlwYV9yZWdfcGE6dWxv
+bmcAcGFybT1tdXhfaWQ6UjEgdW50YWdnZWQgUEROIG11eCwgMS4uMjU0ICgwID0gbGVnYWN5IHNl
+cXVlbmNlciBvbmx5KQBwYXJtdHlwZT1tdXhfaWQ6dWludABkZXBlbmRzPQBuYW1lPWFvZF9pcGFz
+ZXEAdmVybWFnaWM9NS40LjI2OCBwcmVlbXB0IG1vZF91bmxvYWQgQVJNdjcgcDJ2OCAAAAAAAAAA
+AAAAAAAAAAAkAf8ALAAAAAkAAAAAAAAAAAAAACQB/wA0AAAAEwAAAAAAAAAAAAAAJAH/ACAAAAAb
+AAAAAAAAAAAAAAAkAf8AEAAAACMAAAAAAAAAAAAAACQB/wAMAAAALAAAAAAAAAAAAAAAJAH/AAgA
+AAA0AAAAAAAAAAAAAAAkAf8ABAAAADwAAAAAAAAAAAAAACQB/wAkAAAARQAAAAAAAAAAAAAAJAH/
+ACgAAABOAAAAAAAAAAAAAAAkAf8AFAAAAFYAAAAAAAAAAAAAACQB/wAcAAAAYAAAAAAAAAAAAAAA
+JAH/AC0AAABnAAAAAAAAAAAAAACkAf8AHAAAAHAAAAAAAAAAAAAAAKQB/wAuAAAAeAAAAAAAAAAA
+AAAAJAH/ABgAAACCAAAAAAAAAAAAAAAkAf8ABAAAAIoAAAAAAAAAAAAAACQB/wAAAAAAjQAAAAAA
+AAAAAAAAJAH/ADgAAACYAAAAAAAAAAAAAAAkAf8AGAAAAAgAAAAEAAAAkAIAAJsCAAB4AAAAAQAA
+ACwBAAABAAAAAAAAAAAAAAAAAAAAYW9kX2lwYXNlcQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAABHQ0M6IChEZWJpYW4gMTIuMi4wLTE0KSAxMi4yLjAAAEdDQzog
+KERlYmlhbiAxMi4yLjAtMTQpIDEyLjIuMABBLgAAAGFlYWJpAAEkAAAABTctQQAGCgdBCAEJAhIC
+FAEVARcDGAEZARoCHgQiAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwADAAAAAAAAAAAA
+AAAAAAMABQAAAAAAAAAAAAAAAAADAAcAAAAAAAAAAAAAAAAAAwANAAAAAAAAAAAAAAAAAAMAFAAA
+AAAAAAAAAAAAAAADABgAAAAAAAAAAAAAAAAAAwAdAAEAAAAAAAAAAAAAAAAAGgAEAAAAKgQAAAkA
+AAABABUAGgAAADMEAAAQAAAAAQAVAC0AAABDBAAAMAAAAAEAFQABAAAAAAAAAAAAAAAAAAIARAAA
+AAAAAAAYAAAAAQACAEwAAAAAAAAAAAAAAAAAAwBPAAAAAAAAAIQAAAACAAMAAQAAAHwAAAAAAAAA
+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
+AQAWAAAGAAAEAQAAFAAAAAEAFgAQBgAAGAEAABQAAAABABYAIgYAACwBAAAUAAAAAQAWADIGAABA
+AQAAFAAAAAEAFgA9BgAAVAEAABQAAAABABYAUAYAAGgBAAAUAAAAAQAWAAEAAAAAAAAAAAAAAAAA
+DQABAAAAAAAAAAAAAAAAABQAAQAAAAAAAAAAAAAAAAAVAAEAAAAqBAAAAAAAAAAAFQBfBgAAAAAA
+AAAAAAAQAAAAewYAAAAAAAAAAAAAEAAAAIoGAAAAAAAAAAAAABAAAACaBgAAAAAAAEACAAARABoA
+qAYAAAAAAAAAAAAAEAAAAL8GAAAAAAAAAAAAABAAAADHBgAAAAAAAGgAAAASAAcA1gYAAAAAAAAA
+AAAAEAAAAOoGAAAAAAAAAAAAABAAAAD/BgAAAAAAAJQCAAASAAUACwcAAAAAAAAAAAAAEAAAABsH
+AAAAAAAAAAAAABAAAAAjBwAAAAAAAAAAAAAQAAAAMAcAAAAAAAAAAAAAEAAAADcHAAAAAAAAAAAA
+ABAAAABUBwAAAAAAAAAAAAAQAAAAXAcAAAAAAAAAAAAAEAAAAHMHAAAAAAAAAAAAABAAAAAAJGQA
+X19VTklRVUVfSURfZGVwZW5kczI4AF9fVU5JUVVFX0lEX25hbWUyNwBfX1VOSVFVRV9JRF92ZXJt
+YWdpYzI2AF9ub3RlXzYAJGEAc25hcHNob3QAdW50YWdnZWRfc25hdAB1cGxpbmtfYWN0aXZlAGlu
+c3RhbGwAcmVzdG9yZQBjbGtfb2ZmAGFvZF9pcGFzZXFfZm4AYW9kX2lwYXNlcV9pbml0AGFvZF9p
+cGFzZXFfZXhpdABfX3BhcmFtX3N0cl9yZXZlcnRlZABfX3BhcmFtX3N0cl9yZWFzc2VydHMAX19w
+YXJhbV9zdHJfYXBwbGllZABfX3BhcmFtX3N0cl9jdXJfbmF0AF9fcGFyYW1fc3RyX2N1cl9tZXRh
+AF9fcGFyYW1fc3RyX2N1cl91Y3AAX19wYXJhbV9zdHJfY3VyX3NlcQBfX3BhcmFtX3N0cl9vcmln
+X3VjcABfX3BhcmFtX3N0cl9vcmlnX3NlcQBfX3BhcmFtX3N0cl9jdXJfaGRyAF9fcGFyYW1fc3Ry
+X29yaWdfbWV0YQBfX3BhcmFtX3N0cl9kcnlydW4AX19wYXJhbV9zdHJfcmVhc3NlcnQAX19wYXJh
+bV9zdHJfY29uZmlybQBfX3BhcmFtX3N0cl9kZWFkbWFuX3MAX19wYXJhbV9zdHJfbmV3X3NlcQBf
+X3BhcmFtX3N0cl9lcABfX3BhcmFtX3N0cl9pcGFfcmVnX3BhAF9fcGFyYW1fc3RyX211eF9pZABj
+bG9nAHJlZ3MAdF9zdGFydAB0YXNrAF9fVU5JUVVFX0lEX2Rlc2NyaXB0aW9uNjcAX19VTklRVUVf
+SURfbGljZW5zZTY2AF9fVU5JUVVFX0lEX3JldmVydGVkdHlwZTY1AF9fVU5JUVVFX0lEX3JlYXNz
+ZXJ0c3R5cGU2NABfX1VOSVFVRV9JRF9hcHBsaWVkdHlwZTYzAF9fVU5JUVVFX0lEX2N1cl9uYXR0
+eXBlNjIAX19VTklRVUVfSURfY3VyX21ldGF0eXBlNjEAX19VTklRVUVfSURfY3VyX3VjcHR5cGU2
+MABfX1VOSVFVRV9JRF9jdXJfc2VxdHlwZTU5AF9fVU5JUVVFX0lEX29yaWdfdWNwdHlwZTU4AF9f
+VU5JUVVFX0lEX29yaWdfc2VxdHlwZTU3AF9fVU5JUVVFX0lEX2N1cl9oZHJ0eXBlNTYAX19VTklR
+VUVfSURfb3JpZ19tZXRhdHlwZTU1AF9fVU5JUVVFX0lEX2RyeXJ1bjU0AF9fVU5JUVVFX0lEX2Ry
+eXJ1bnR5cGU1MwBfX1VOSVFVRV9JRF9yZWFzc2VydDUyAF9fVU5JUVVFX0lEX3JlYXNzZXJ0dHlw
+ZTUxAF9fVU5JUVVFX0lEX2NvbmZpcm01MABfX1VOSVFVRV9JRF9jb25maXJtdHlwZTQ5AF9fVU5J
+UVVFX0lEX2RlYWRtYW5fczQ4AF9fVU5JUVVFX0lEX2RlYWRtYW5fc3R5cGU0NwBfX1VOSVFVRV9J
+RF9uZXdfc2VxNDYAX19VTklRVUVfSURfbmV3X3NlcXR5cGU0NQBfX1VOSVFVRV9JRF9lcDQ0AF9f
+VU5JUVVFX0lEX2VwdHlwZTQzAF9fVU5JUVVFX0lEX2lwYV9yZWdfcGE0MgBfX1VOSVFVRV9JRF9p
+cGFfcmVnX3BhdHlwZTQxAF9fVU5JUVVFX0lEX211eF9pZDQwAF9fVU5JUVVFX0lEX211eF9pZHR5
+cGUzOQBfX3BhcmFtX3JldmVydGVkAF9fcGFyYW1fcmVhc3NlcnRzAF9fcGFyYW1fYXBwbGllZABf
+X3BhcmFtX2N1cl9uYXQAX19wYXJhbV9jdXJfbWV0YQBfX3BhcmFtX2N1cl91Y3AAX19wYXJhbV9j
+dXJfc2VxAF9fcGFyYW1fb3JpZ191Y3AAX19wYXJhbV9vcmlnX3NlcQBfX3BhcmFtX2N1cl9oZHIA
+X19wYXJhbV9vcmlnX21ldGEAX19wYXJhbV9kcnlydW4AX19wYXJhbV9yZWFzc2VydABfX3BhcmFt
+X2NvbmZpcm0AX19wYXJhbV9kZWFkbWFuX3MAX19wYXJhbV9uZXdfc2VxAF9fcGFyYW1fZXAAX19w
+YXJhbV9pcGFfcmVnX3BhAF9fcGFyYW1fbXV4X2lkAGlwYTNfaW5jX2NsaWVudF9lbmFibGVfY2xr
+cwBwYXJhbV9vcHNfdWludABwYXJhbV9vcHNfdWxvbmcAX190aGlzX21vZHVsZQBfX2FlYWJpX3Vu
+d2luZF9jcHBfcHIwAGlvdW5tYXAAY2xlYW51cF9tb2R1bGUAa3RocmVhZF9zaG91bGRfc3RvcABt
+c2xlZXBfaW50ZXJydXB0aWJsZQBpbml0X21vZHVsZQB3YWtlX3VwX3Byb2Nlc3MAaW9yZW1hcABr
+dGhyZWFkX3N0b3AAcHJpbnRrAGlwYTNfZGVjX2NsaWVudF9kaXNhYmxlX2Nsa3MAamlmZmllcwBr
+dGhyZWFkX2NyZWF0ZV9vbl9ub2RlAHBhcmFtX29wc19ib29sAAAAfAAAAAIHAACAAAAAAgYAAMQA
+AAACBwAAIAEAAAIHAAAkAQAAAgYAAPwBAAACBwAAAAIAAAIGAAA0AwAAAgYAADgDAAACBwAAQAMA
+AB2bAABEAwAAAgYAAFQDAAAclAAAbAMAAByVAABwAwAAHJQAAJgDAAAcjQAAzAMAAByaAAAwBAAA
+HJoAAGgEAAAcmgAAcAQAAAIHAAB0BAAAAgYAAHgEAAACBAAAfAQAAAIGAACABAAAApwAAIQEAAAC
+BAAAiAQAAAIEAAA4AAAAHJoAAGwAAAAcmgAAxAAAAByYAADcAAAAHI0AAOAAAAAcDwAAEAEAABya
+AAAgAQAAHB8AACgBAAAcmgAAVAEAABwfAABcAQAAHJIAAHABAAAcmgAAiAEAABwTAACgAQAAHJoA
+AKQBAAAcHwAArAEAABySAAC0AQAAHBkAALgBAAAcDwAAyAEAABwWAADUAQAAHBwAANgBAAAcHwAA
+4AEAABySAADsAQAAHB8AAPwBAAAcmgAAHAIAABydAAA0AgAAHI0AADgCAAAcHAAAPAIAABwfAABE
+AgAAHJIAAFACAAAclwAAXAIAAAIHAABgAgAAAgYAAGQCAAACBAAAaAIAAAIEAABsAgAAAgYAAHAC
+AAACBAAAdAIAAAIEAAB8AgAAAgQAAIACAAACBAAAhAIAAAIEAACIAgAAApwAAIwCAAACIgAAkAIA
+AAIEAAAUAAAAHJkAADQAAAAcjQAAOAAAABwcAAA8AAAAHA8AAEAAAAAcHwAATAAAAByaAABYAAAA
+HZIAAFwAAAACBwAAYAAAAAIGAABkAAAAAgQAAAAAAAAqAQAAAAAAAACRAAAIAAAAKgEAABAAAAAq
+AQAAGAAAACoBAAAgAAAAKgEAACgAAAAqAQAAMAAAACoBAAAAAAAAKgIAAAAAAAAAkQAAAAAAACoD
+AAAAAAAAAJEAAAAAAAACBQAABAAAAAKQAAAIAAAAAp4AABAAAAACBwAAFAAAAAIFAAAYAAAAApAA
+ABwAAAACjgAAJAAAAAIHAAAoAAAAAgUAACwAAAACkAAAMAAAAAKOAAA4AAAAAgcAADwAAAACBQAA
+QAAAAAKQAABEAAAAAo4AAEwAAAACBwAAUAAAAAIFAABUAAAAApAAAFgAAAACjgAAYAAAAAIHAABk
+AAAAAgUAAGgAAAACkAAAbAAAAAKOAAB0AAAAAgcAAHgAAAACBQAAfAAAAAKQAACAAAAAAo4AAIgA
+AAACBwAAjAAAAAIFAACQAAAAApAAAJQAAAACjgAAnAAAAAIHAACgAAAAAgUAAKQAAAACkAAAqAAA
+AAKOAACwAAAAAgcAALQAAAACBQAAuAAAAAKQAAC8AAAAAo4AAMQAAAACBwAAyAAAAAIFAADMAAAA
+ApAAANAAAAACjgAA2AAAAAIHAADcAAAAAgUAAOAAAAACkAAA5AAAAAKeAADsAAAAAgcAAPAAAAAC
+BQAA9AAAAAKQAAD4AAAAAp4AAAABAAACBgAABAEAAAIFAAAIAQAAApAAAAwBAAACngAAFAEAAAIH
+AAAYAQAAAgUAABwBAAACkAAAIAEAAAKOAAAoAQAAAgYAACwBAAACBQAAMAEAAAKQAAA0AQAAAo4A
+ADwBAAACBgAAQAEAAAIFAABEAQAAApAAAEgBAAACjgAAUAEAAAIGAABUAQAAAgUAAFgBAAACkAAA
+XAEAAAKPAABkAQAAAgcAAGgBAAACBQAAbAEAAAKQAABwAQAAAo4AAHgBAAACBwAACAAAAAIEAAAM
+AAAAAgQAAPQAAAAClgAAAAIAAAKTAAAALnN5bXRhYgAuc3RydGFiAC5zaHN0cnRhYgAubm90ZS5n
+bnUuYnVpbGQtaWQALm5vdGUuTGludXgALnJlbC50ZXh0AC5yZWwuaW5pdC50ZXh0AC5yZWwuZXhp
+dC50ZXh0AC5BUk0uZXh0YWIALnJlbC5BUk0uZXhpZHgALnJvZGF0YS5zdHIxLjEALkFSTS5leHRh
+Yi5pbml0LnRleHQALnJlbC5BUk0uZXhpZHguaW5pdC50ZXh0AC5BUk0uZXh0YWIuZXhpdC50ZXh0
+AC5yZWwuQVJNLmV4aWR4LmV4aXQudGV4dAAucm9kYXRhAC5tb2RpbmZvAC5yZWxfX3BhcmFtAC5y
+ZWwuZGF0YQAucmVsLmdudS5saW5rb25jZS50aGlzX21vZHVsZQAuaW5pdC5wbHQALmJzcwAubm90
+ZS5HTlUtc3RhY2sALmNvbW1lbnQALkFSTS5hdHRyaWJ1dGVzAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAbAAAABwAAAAIAAAAAAAAANAAAACQAAAAAAAAAAAAAAAQAAAAA
+AAAALgAAAAcAAAACAAAAAAAAAFgAAAAYAAAAAAAAAAAAAAAEAAAAAAAAAD4AAAABAAAABgAAAAAA
+AABwAAAAjAQAAAAAAAAAAAAABAAAAAAAAAA6AAAACQAAAEAAAAAAAAAAyCUAAMgAAAAhAAAAAwAA
+AAQAAAAIAAAAlQAAAAEAAAAGAAAAAAAAAPwEAACUAgAAAAAAAAAAAAAEAAAAAAAAAEQAAAAJAAAA
+QAAAAAAAAACQJgAAUAEAACEAAAAFAAAABAAAAAgAAADDAAAAAQAAAAYAAAAAAAAAkAcAAGgAAAAA
+AAAAAAAAAAQAAAAAAAAAUwAAAAkAAABAAAAAAAAAAOAnAABQAAAAIQAAAAcAAAAEAAAACAAAADEB
+AAABAAAABgAAAGgAAAD4BwAAAQAAAAAAAAAAAAAAAQAAAAAAAABiAAAAAQAAAAIAAAAAAAAA+QcA
+AAAAAAAAAAAAAAAAAAEAAAAAAAAAcQAAAAEAAHCCAAAAAAAAAPwHAAA4AAAAAwAAAAAAAAAEAAAA
+AAAAAG0AAAAJAAAAQAAAAAAAAAAwKAAAQAAAACEAAAALAAAABAAAAAgAAAB8AAAAAQAAADIAAAAA
+AAAANAgAAKsCAAAAAAAAAAAAAAEAAAABAAAAiwAAAAEAAAACAAAAAAAAAN8KAAAAAAAAAAAAAAAA
+AAABAAAAAAAAAKQAAAABAABwggAAAAAAAADgCgAACAAAAAUAAAAAAAAABAAAAAAAAACgAAAACQAA
+AEAAAAAAAAAAcCgAABAAAAAhAAAADwAAAAQAAAAIAAAAuQAAAAEAAAACAAAAAAAAAOgKAAAAAAAA
+AAAAAAAAAAABAAAAAAAAANIAAAABAABwggAAAAAAAADoCgAACAAAAAcAAAAAAAAABAAAAAAAAADO
+AAAACQAAAEAAAAAAAAAAgCgAABAAAAAhAAAAEgAAAAQAAAAIAAAA5wAAAAEAAAACAAAAAAAAAPAK
+AACfAAAAAAAAAAAAAAABAAAAAAAAAO8AAAABAAAAAgAAAAAAAACPCwAAcwQAAAAAAAAAAAAAAQAA
+AAAAAAD8AAAAAQAAAAIAAAAAAAAABBAAAHwBAAAAAAAAAAAAAAQAAAAAAAAA+AAAAAkAAABAAAAA
+AAAAAJAoAABgAgAAIQAAABYAAAAEAAAACAAAAAgBAAABAAAAAwAAAAAAAACAEQAAHQAAAAAAAAAA
+AAAABAAAAAAAAAAEAQAACQAAAEAAAAAAAAAA8CoAABAAAAAhAAAAGAAAAAQAAAAIAAAAEgEAAAEA
+AAADAAAAAAAAAKARAABAAgAAAAAAAAAAAAAEAAAAAAAAAA4BAAAJAAAAQAAAAAAAAAAAKwAAEAAA
+ACEAAAAaAAAABAAAAAgAAAAsAQAAAQAAAAIAAABAAgAA4BMAAAEAAAAAAAAAAAAAAAEAAAAAAAAA
+NgEAAAgAAAADAAAAAAAAAOQTAABAAAAAAAAAAAAAAAAEAAAAAAAAADsBAAABAAAAAAAAAAAAAADk
+EwAAAAAAAAAAAAAAAAAAAQAAAAAAAABLAQAAAQAAADAAAAAAAAAA5BMAAEAAAAAAAAAAAAAAAAEA
+AAABAAAAVAEAAAMAAHAAAAAAAAAAACQUAAAvAAAAAAAAAAAAAAABAAAAAAAAAAEAAAACAAAAAAAA
+AAAAAABUFAAA8AkAACIAAACNAAAABAAAABAAAAAJAAAAAwAAAAAAAAAAAAAARB4AAIIHAAAAAAAA
+AAAAAAEAAAAAAAAAEQAAAAMAAAAAAAAAAAAAABArAABkAQAAAAAAAAAAAAABAAAAAAAAAA==
+AOD_PAYLOAD_EOF
+}
+
+payload_upload_r4() { cat <<'AOD_PAYLOAD_EOF'
+f0VMRgEBAQAAAAAAAAAAAAEAKAABAAAAAAAAAAAAAAB0LAAAAAAABTQAAAAAACgAJAAjAAQAAAAU
+AAAAAwAAAEdOVQCL+AJQmNdpwUvy7vvRvMwb/+PH0QYAAAABAAAAAAEAAExpbnV4AAAAAAAAAHQA
+n+V0MJ/lABCQ5QAgk+WCM6DhgiOB4AEqguI8IILiACCS5QQggOVBLYPiNCCC4gIggeAAIJLlCCCA
+5QEqg+IcIILiAiCB4AAgkuUMIIDlASqD4gwgguICIIHgACCS5QE6g+IQIIDlEDCD4gMQgeAAMJHl
+FDCA5R7/L+EAAAAAAAAAADggn+UQMJLlAzAD4gEAU+MIAAAaFACS5c8EwOP/CMDj/wzA44AAwOMO
+AEDiEA9v4aACoOEe/y/hAACg4x7/L+EAAAAAUBCf5VAwn+UEIJHlBDCT5QMAUuENAAAaCDCR5QAA
+U+MKAAAaEEAt6eP//+sAAFDjEIC9CAwwkeUYIJHl/zgD4gIIU+EBAKADAACgExCAvegAAKDjHv8v
+4QAAAAAAAAAAzDCf5QTgLeXIIJ/lGACT5QAAUOMSAAAKHBCT5QDIoOH/6AHiAAhe4Q0AAAoA4JLl
+/xjB4wwQgeEcAAHjAMCT5Y7jgOAOwIzgABCM5U7wf/UAEJLlgQOA4AAQk+UAEIHgABCR5QBQkug8
+EAHjAACT5YzDgeAMAIDgAOCA5U7wf/UA4JLlAACT5Y4TgeCOw6DhARCA4AAQkeV0EAHjAcCM4AwA
+gOAAwKDjAMCA5U7wf/UAIJLlghOB4AAgk+UBIILgACCS5SAgk+UBIILiICCD5QTwneQAAAAAAAAA
+ACghn+V0AAHjMEAt6SAxn+UAEJLlgQOA4AAQk+UAEIHgGACT5QAAUOMzAAAKAACR5QAAUOMwAAAK
+ABCS5TwAAeOBA4DgABCT5QAQgeAAEJHlBACS5QEAUOEMAAAaAMCS5TwQAeMAAJPlKOCT5YzDgeAM
+AIDgAOCA5U7wf/UAAJLlgBOB4AAAk+UBEIDgABCR5RgQk+UAAFHjMIC9CBzgk+UBWKDh/+gO4gEI
+XuEwgL0IABCS5RwAAeMAwJPlgROA4AHAjOAAEJzl/0gB4gQAVeEwgL0Y/xjB4w4QgeEAEIzlTvB/
+9QAgkuUAMJPlggOA4AAwg+AAMJPlMIC96CQAk+UAAIHlTvB/9QAQkuV0AAHjgQOA4AAQk+UAEIHg
+ABCR5RgQk+UAAFHjy///CsH//+oAAAAAAAAAAAAAn+X+///qCAAAAHBALekcQZ/lHGGf5f7//+sA
+AFDjAQAACgAAoONwgL3o+g+g4/7//+v+///rAABQ4/X//xosMNTlAABT4/L//xotMNTlAABT4+//
+/xoGAKDh/v//6xf//+sYMJTlAABT4woAAApF///rAABQ4wcAABqR///rD///67AAn+UBMKDjLDDE
+5f7//+vZ///r3v//6pxQn+UYMJXlAABT4xMAAAouINTlAABS4xAAABqEIJ/lZBCg45EDA+AAIJLl
+AjBD4DAglOUCAHPhCAAAWnr//+v4/v/rATCg4xgQleUsMMTlVACf5dQgxOH+///r5f//6hww1eUA
+AFPj4v//CgQw1OUXAFPj3///GjT//+vp/v/rNBCU5SQAn+UBEIHiNBCE5f7//+vX///qAAAAAAgA
+AAAAAAAAAAAAAAAAAAA1AAAAhQAAADdALelQQp/lUFKf5TgAlOUAIJXlAABQ4wQAAApQMOvnAABT
+4wEAABoeAFLjBQAAmgAQoOEoAp/l/v//6xUA4OMM0I3iMIC96AQQleX/AFHjADCgkwEwoIMXAFHj
+ATCDAwAAU+MCAAAK+AGf5f7//+vx///qGDCU5QAAU+MPAAAK/gBT4wgAUpMBIKATACCgA/0HUOMB
+IIITBABR4wEgghMAAFLj5P//GhgwleUAAFPj4f//Ci4w1OUAAFPj3v//GgIaoOP+///rAABQ4wAA
+hOULAOAD2f//CowBn+X+///r/v//6wgwlOUMEJTlBCCU5RAAlOUkMITlHBCE5SgghOUEAI3lABCN
+5WABn+UAEJXl/v//6y0w1OUAAFPjBAAACv7//+tIAZ/l/v//6wAAoOPC///qKDDU5RcAU+MEAAAa
+JDCU5Swhn+VTMPDnAgBT4QkAAAr+///rAACU5f7//+skMJTlKCCU5QAQleUIAZ/l/v//6xIA4OOw
+///qGDCU5QAAU+MKAAAK/v//6wAAUOMHAAAaECCU5RQQlOXcAJ/l/v//6/7//+sAAJTl/v//6+//
+/+r+///r/v//6xgwlOUAAFPjCAAACv7//+sAAFDjBQAAGv7//+v+///rAACU5f7//+sEAODjlP//
+6v7//+sYMJXlBgCU6YQAn+X+///rgDCf5YAAn+UAIODjABCg4wAwk+UwMITlcDCf5f7//+sAUKDh
+AQpw4wgAAJo8AITlNACf5f7//+v+///r/v//6wAAlOX+///rPACU5Xv//+r+///rPFCE5bP//+oA
+AAAAAAAAAMMAAADtAAAACAAAAA0BAABOAQAAHwABAHUBAADCAQAA/gEAAAAAAAAAAAAATQIAABBA
+LelQQJ/lPACU5QAAUOMAAAAK/v//6y0w1OUAAFPjCgAAGiww1OUAAFPjBwAAGigAn+X+///r/v//
+6/7//+v+///rGACf5QYAlOn+///rAACU5RBAvej+///qAAAAAAgAAABYAgAAAAAAAAAAAACwsLCA
+hAAAALCwsIDIAAAAsLCogCgBAACwAISABAIAALCwqYA8AwAAsLCwgEgDAACwsKqAATRhb2RfaXBh
+c2VxOiBlbmRwb2ludCBjaGFuZ2VkLCBlbmRpbmcgdXBsaW5rIHRyaWFsCgABNGFvZF9pcGFzZXE6
+IGRlYWQtbWFuIGV4cGlyZWQgKG5vIGNvbmZpcm0gaW4gJXVzKTogcmVzdG9yZWQgc2VxPTB4JXgg
+dWNwPTB4JXgKAAE2YW9kX2lwYXNlcTogcGlwZSByZS1wcm9ncmFtbWVkIGJ5IGRyaXZlcjsgcmUt
+YXBwbGllZCAoIyV1KQoAATNhb2RfaXBhc2VxOiBiYWQgaXBhX3JlZ19wYT0lbHggLyBlcD0ldQoA
+ATNhb2RfaXBhc2VxOiBiYWQgbmV3X3NlcSAweCV4CgABNmFvZF9pcGFzZXE6IGVwJXUgc2VxPTB4
+JXggdWNwX2NmZz0weCV4IGhkcl9tZXRhPTB4JXggbmF0PTB4JXgKAAE2YW9kX2lwYXNlcTogZHJ5
+cnVuLCBub3RoaW5nIHdyaXR0ZW4KAAEzYW9kX2lwYXNlcTogZXAldSBpcyBub3QgaW4gdGhlIEVv
+R1JFIHN0YXRlIChzZXEgMHgleCwgdWNwIDB4JXgpOyByZWZ1c2luZwoAATNhb2RfaXBhc2VxOiBl
+eHBlY3RlZCB1bnRhZ2dlZCBzb3VyY2UgTkFUIChoZHI9JXggbmF0PSV4KQoAATZhb2RfaXBhc2Vx
+OiBpbnN0YWxsZWQgc2VxPTB4JXggdWNwX2NmZz0weCV4IChkZWFkLW1hbiAldXMgdW5sZXNzIGNv
+bmZpcm09WSkKAGFvZF9pcGFzZXEAATZhb2RfaXBhc2VxOiB1bmxvYWRlZCwgcmVzdG9yZWQgc2Vx
+PTB4JXggdWNwX2NmZz0weCV4CgBBT0RfSVBBU0VRAC93L2FvZF9pcGFzZXEuYwAAAAAAALCpAoAA
+AAAAsLCogHJldmVydGVkAHJlYXNzZXJ0cwBhcHBsaWVkAGN1cl9uYXQAY3VyX21ldGEAY3VyX3Vj
+cABjdXJfc2VxAG9yaWdfdWNwAG9yaWdfc2VxAGN1cl9oZHIAb3JpZ19tZXRhAGRyeXJ1bgByZWFz
+c2VydABjb25maXJtAGRlYWRtYW5fcwBuZXdfc2VxAGVwAGlwYV9yZWdfcGEAbXV4X2lkAGRlc2Ny
+aXB0aW9uPUFPRDMxMU5LOiBub3JtYWwgSVBBIHVwbGluayBzZXF1ZW5jZXIgb24gdGhlIFJUSyBl
+dGggcHJvZHVjZXIgKHVuZG8gRW9HUkUgVUNQKQBsaWNlbnNlPUdQTABwYXJtdHlwZT1yZXZlcnRl
+ZDpib29sAHBhcm10eXBlPXJlYXNzZXJ0czp1aW50AHBhcm10eXBlPWFwcGxpZWQ6dWludABwYXJt
+dHlwZT1jdXJfbmF0OnVpbnQAcGFybXR5cGU9Y3VyX21ldGE6dWludABwYXJtdHlwZT1jdXJfdWNw
+OnVpbnQAcGFybXR5cGU9Y3VyX3NlcTp1aW50AHBhcm10eXBlPW9yaWdfdWNwOnVpbnQAcGFybXR5
+cGU9b3JpZ19zZXE6dWludABwYXJtdHlwZT1jdXJfaGRyOnVpbnQAcGFybXR5cGU9b3JpZ19tZXRh
+OnVpbnQAcGFybT1kcnlydW46WSA9IG9ubHkgcmVhZCBhbmQgcmVwb3J0LCBuZXZlciB3cml0ZQBw
+YXJtdHlwZT1kcnlydW46Ym9vbABwYXJtPXJlYXNzZXJ0OlkgPSByZS1hcHBseSBpZiB0aGUgSVBB
+IGRyaXZlciByZS1wcm9ncmFtcyB0aGUgcGlwZQBwYXJtdHlwZT1yZWFzc2VydDpib29sAHBhcm09
+Y29uZmlybTpZID0ga2VlcCB0aGUgY2hhbmdlIChjYW5jZWxzIHRoZSBkZWFkLW1hbikAcGFybXR5
+cGU9Y29uZmlybTpib29sAHBhcm09ZGVhZG1hbl9zOkF1dG8tcmVzdG9yZSBhZnRlciB0aGlzIG1h
+bnkgc2Vjb25kcyB1bmxlc3MgY29uZmlybT1ZICgwID0gb2ZmKQBwYXJtdHlwZT1kZWFkbWFuX3M6
+dWludABwYXJtPW5ld19zZXE6U2VxdWVuY2VyIHRvIGluc3RhbGwgKGRlZmF1bHQgMHg0ID0gMk5E
+X1BLVF9QUk9DRVNTX1BBU1NfTk9fREVDX1VDUCkAcGFybXR5cGU9bmV3X3NlcTp1aW50AHBhcm09
+ZXA6SVBBIGVuZHBvaW50IG9mIFJUS19FVEhFUk5FVF9QUk9EIChkZWZhdWx0IDgpAHBhcm10eXBl
+PWVwOnVpbnQAcGFybT1pcGFfcmVnX3BhOlBoeXNpY2FsIElQQV9DRkcgYmFzZSA9IGlwYS1iYXNl
+ICsgcWNvbSxpcGEtY2ZnLW9mZnNldCAocmVxdWlyZWQpAHBhcm10eXBlPWlwYV9yZWdfcGE6dWxv
+bmcAcGFybT1tdXhfaWQ6UjEgdW50YWdnZWQgUEROIG11eCwgMS4uMjU0ICgwID0gbGVnYWN5IHNl
+cXVlbmNlciBvbmx5KQBwYXJtdHlwZT1tdXhfaWQ6dWludABkZXBlbmRzPQBuYW1lPWFvZF9pcGFz
+ZXEAdmVybWFnaWM9NS40LjI4MSBwcmVlbXB0IG1vZF91bmxvYWQgQVJNdjcgcDJ2OCAAAAAAAAAA
+AAAAAAAAAAAkAf8ALAAAAAkAAAAAAAAAAAAAACQB/wA0AAAAEwAAAAAAAAAAAAAAJAH/ACAAAAAb
+AAAAAAAAAAAAAAAkAf8AEAAAACMAAAAAAAAAAAAAACQB/wAMAAAALAAAAAAAAAAAAAAAJAH/AAgA
+AAA0AAAAAAAAAAAAAAAkAf8ABAAAADwAAAAAAAAAAAAAACQB/wAkAAAARQAAAAAAAAAAAAAAJAH/
+ACgAAABOAAAAAAAAAAAAAAAkAf8AFAAAAFYAAAAAAAAAAAAAACQB/wAcAAAAYAAAAAAAAAAAAAAA
+JAH/AC0AAABnAAAAAAAAAAAAAACkAf8AHAAAAHAAAAAAAAAAAAAAAKQB/wAuAAAAeAAAAAAAAAAA
+AAAAJAH/ABgAAACCAAAAAAAAAAAAAAAkAf8ABAAAAIoAAAAAAAAAAAAAACQB/wAAAAAAjQAAAAAA
+AAAAAAAAJAH/ADgAAACYAAAAAAAAAAAAAAAkAf8AGAAAAAgAAAAEAAAAkAIAAJsCAAB4AAAAAQAA
+ACwBAAABAAAAAAAAAAAAAAAAAAAAYW9kX2lwYXNlcQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAABHQ0M6IChEZWJpYW4gMTIuMi4wLTE0KSAxMi4yLjAAAEdDQzog
+KERlYmlhbiAxMi4yLjAtMTQpIDEyLjIuMABBLgAAAGFlYWJpAAEkAAAABTctQQAGCgdBCAEJAhIC
+FAEVARcDGAEZARoCHgQiAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwADAAAAAAAAAAAA
+AAAAAAMABQAAAAAAAAAAAAAAAAADAAcAAAAAAAAAAAAAAAAAAwANAAAAAAAAAAAAAAAAAAMAFAAA
+AAAAAAAAAAAAAAADABgAAAAAAAAAAAAAAAAAAwAdAAEAAAAAAAAAAAAAAAAAGgAEAAAAKgQAAAkA
+AAABABUAGgAAADMEAAAQAAAAAQAVAC0AAABDBAAAMAAAAAEAFQABAAAAAAAAAAAAAAAAAAIARAAA
+AAAAAAAYAAAAAQACAEwAAAAAAAAAAAAAAAAAAwBPAAAAAAAAAIQAAAACAAMAAQAAAHwAAAAAAAAA
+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
+AQAWAAAGAAAEAQAAFAAAAAEAFgAQBgAAGAEAABQAAAABABYAIgYAACwBAAAUAAAAAQAWADIGAABA
+AQAAFAAAAAEAFgA9BgAAVAEAABQAAAABABYAUAYAAGgBAAAUAAAAAQAWAAEAAAAAAAAAAAAAAAAA
+DQABAAAAAAAAAAAAAAAAABQAAQAAAAAAAAAAAAAAAAAVAAEAAAAqBAAAAAAAAAAAFQBfBgAAAAAA
+AAAAAAAQAAAAewYAAAAAAAAAAAAAEAAAAIoGAAAAAAAAAAAAABAAAACaBgAAAAAAAEACAAARABoA
+qAYAAAAAAAAAAAAAEAAAAL8GAAAAAAAAAAAAABAAAADHBgAAAAAAAGgAAAASAAcA1gYAAAAAAAAA
+AAAAEAAAAOoGAAAAAAAAAAAAABAAAAD/BgAAAAAAAJQCAAASAAUACwcAAAAAAAAAAAAAEAAAABsH
+AAAAAAAAAAAAABAAAAAjBwAAAAAAAAAAAAAQAAAAMAcAAAAAAAAAAAAAEAAAADcHAAAAAAAAAAAA
+ABAAAABUBwAAAAAAAAAAAAAQAAAAXAcAAAAAAAAAAAAAEAAAAHMHAAAAAAAAAAAAABAAAAAAJGQA
+X19VTklRVUVfSURfZGVwZW5kczI4AF9fVU5JUVVFX0lEX25hbWUyNwBfX1VOSVFVRV9JRF92ZXJt
+YWdpYzI2AF9ub3RlXzYAJGEAc25hcHNob3QAdW50YWdnZWRfc25hdAB1cGxpbmtfYWN0aXZlAGlu
+c3RhbGwAcmVzdG9yZQBjbGtfb2ZmAGFvZF9pcGFzZXFfZm4AYW9kX2lwYXNlcV9pbml0AGFvZF9p
+cGFzZXFfZXhpdABfX3BhcmFtX3N0cl9yZXZlcnRlZABfX3BhcmFtX3N0cl9yZWFzc2VydHMAX19w
+YXJhbV9zdHJfYXBwbGllZABfX3BhcmFtX3N0cl9jdXJfbmF0AF9fcGFyYW1fc3RyX2N1cl9tZXRh
+AF9fcGFyYW1fc3RyX2N1cl91Y3AAX19wYXJhbV9zdHJfY3VyX3NlcQBfX3BhcmFtX3N0cl9vcmln
+X3VjcABfX3BhcmFtX3N0cl9vcmlnX3NlcQBfX3BhcmFtX3N0cl9jdXJfaGRyAF9fcGFyYW1fc3Ry
+X29yaWdfbWV0YQBfX3BhcmFtX3N0cl9kcnlydW4AX19wYXJhbV9zdHJfcmVhc3NlcnQAX19wYXJh
+bV9zdHJfY29uZmlybQBfX3BhcmFtX3N0cl9kZWFkbWFuX3MAX19wYXJhbV9zdHJfbmV3X3NlcQBf
+X3BhcmFtX3N0cl9lcABfX3BhcmFtX3N0cl9pcGFfcmVnX3BhAF9fcGFyYW1fc3RyX211eF9pZABj
+bG9nAHJlZ3MAdF9zdGFydAB0YXNrAF9fVU5JUVVFX0lEX2Rlc2NyaXB0aW9uNjcAX19VTklRVUVf
+SURfbGljZW5zZTY2AF9fVU5JUVVFX0lEX3JldmVydGVkdHlwZTY1AF9fVU5JUVVFX0lEX3JlYXNz
+ZXJ0c3R5cGU2NABfX1VOSVFVRV9JRF9hcHBsaWVkdHlwZTYzAF9fVU5JUVVFX0lEX2N1cl9uYXR0
+eXBlNjIAX19VTklRVUVfSURfY3VyX21ldGF0eXBlNjEAX19VTklRVUVfSURfY3VyX3VjcHR5cGU2
+MABfX1VOSVFVRV9JRF9jdXJfc2VxdHlwZTU5AF9fVU5JUVVFX0lEX29yaWdfdWNwdHlwZTU4AF9f
+VU5JUVVFX0lEX29yaWdfc2VxdHlwZTU3AF9fVU5JUVVFX0lEX2N1cl9oZHJ0eXBlNTYAX19VTklR
+VUVfSURfb3JpZ19tZXRhdHlwZTU1AF9fVU5JUVVFX0lEX2RyeXJ1bjU0AF9fVU5JUVVFX0lEX2Ry
+eXJ1bnR5cGU1MwBfX1VOSVFVRV9JRF9yZWFzc2VydDUyAF9fVU5JUVVFX0lEX3JlYXNzZXJ0dHlw
+ZTUxAF9fVU5JUVVFX0lEX2NvbmZpcm01MABfX1VOSVFVRV9JRF9jb25maXJtdHlwZTQ5AF9fVU5J
+UVVFX0lEX2RlYWRtYW5fczQ4AF9fVU5JUVVFX0lEX2RlYWRtYW5fc3R5cGU0NwBfX1VOSVFVRV9J
+RF9uZXdfc2VxNDYAX19VTklRVUVfSURfbmV3X3NlcXR5cGU0NQBfX1VOSVFVRV9JRF9lcDQ0AF9f
+VU5JUVVFX0lEX2VwdHlwZTQzAF9fVU5JUVVFX0lEX2lwYV9yZWdfcGE0MgBfX1VOSVFVRV9JRF9p
+cGFfcmVnX3BhdHlwZTQxAF9fVU5JUVVFX0lEX211eF9pZDQwAF9fVU5JUVVFX0lEX211eF9pZHR5
+cGUzOQBfX3BhcmFtX3JldmVydGVkAF9fcGFyYW1fcmVhc3NlcnRzAF9fcGFyYW1fYXBwbGllZABf
+X3BhcmFtX2N1cl9uYXQAX19wYXJhbV9jdXJfbWV0YQBfX3BhcmFtX2N1cl91Y3AAX19wYXJhbV9j
+dXJfc2VxAF9fcGFyYW1fb3JpZ191Y3AAX19wYXJhbV9vcmlnX3NlcQBfX3BhcmFtX2N1cl9oZHIA
+X19wYXJhbV9vcmlnX21ldGEAX19wYXJhbV9kcnlydW4AX19wYXJhbV9yZWFzc2VydABfX3BhcmFt
+X2NvbmZpcm0AX19wYXJhbV9kZWFkbWFuX3MAX19wYXJhbV9uZXdfc2VxAF9fcGFyYW1fZXAAX19w
+YXJhbV9pcGFfcmVnX3BhAF9fcGFyYW1fbXV4X2lkAGlwYTNfaW5jX2NsaWVudF9lbmFibGVfY2xr
+cwBwYXJhbV9vcHNfdWludABwYXJhbV9vcHNfdWxvbmcAX190aGlzX21vZHVsZQBfX2FlYWJpX3Vu
+d2luZF9jcHBfcHIwAGlvdW5tYXAAY2xlYW51cF9tb2R1bGUAa3RocmVhZF9zaG91bGRfc3RvcABt
+c2xlZXBfaW50ZXJydXB0aWJsZQBpbml0X21vZHVsZQB3YWtlX3VwX3Byb2Nlc3MAaW9yZW1hcABr
+dGhyZWFkX3N0b3AAcHJpbnRrAGlwYTNfZGVjX2NsaWVudF9kaXNhYmxlX2Nsa3MAamlmZmllcwBr
+dGhyZWFkX2NyZWF0ZV9vbl9ub2RlAHBhcmFtX29wc19ib29sAAAAfAAAAAIHAACAAAAAAgYAAMQA
+AAACBwAAIAEAAAIHAAAkAQAAAgYAAPwBAAACBwAAAAIAAAIGAAA0AwAAAgYAADgDAAACBwAAQAMA
+AB2bAABEAwAAAgYAAFQDAAAclAAAbAMAAByVAABwAwAAHJQAAJgDAAAcjQAAzAMAAByaAAAwBAAA
+HJoAAGgEAAAcmgAAcAQAAAIHAAB0BAAAAgYAAHgEAAACBAAAfAQAAAIGAACABAAAApwAAIQEAAAC
+BAAAiAQAAAIEAAA4AAAAHJoAAGwAAAAcmgAAxAAAAByYAADcAAAAHI0AAOAAAAAcDwAAEAEAABya
+AAAgAQAAHB8AACgBAAAcmgAAVAEAABwfAABcAQAAHJIAAHABAAAcmgAAiAEAABwTAACgAQAAHJoA
+AKQBAAAcHwAArAEAABySAAC0AQAAHBkAALgBAAAcDwAAyAEAABwWAADUAQAAHBwAANgBAAAcHwAA
+4AEAABySAADsAQAAHB8AAPwBAAAcmgAAHAIAABydAAA0AgAAHI0AADgCAAAcHAAAPAIAABwfAABE
+AgAAHJIAAFACAAAclwAAXAIAAAIHAABgAgAAAgYAAGQCAAACBAAAaAIAAAIEAABsAgAAAgYAAHAC
+AAACBAAAdAIAAAIEAAB8AgAAAgQAAIACAAACBAAAhAIAAAIEAACIAgAAApwAAIwCAAACIgAAkAIA
+AAIEAAAUAAAAHJkAADQAAAAcjQAAOAAAABwcAAA8AAAAHA8AAEAAAAAcHwAATAAAAByaAABYAAAA
+HZIAAFwAAAACBwAAYAAAAAIGAABkAAAAAgQAAAAAAAAqAQAAAAAAAACRAAAIAAAAKgEAABAAAAAq
+AQAAGAAAACoBAAAgAAAAKgEAACgAAAAqAQAAMAAAACoBAAAAAAAAKgIAAAAAAAAAkQAAAAAAACoD
+AAAAAAAAAJEAAAAAAAACBQAABAAAAAKQAAAIAAAAAp4AABAAAAACBwAAFAAAAAIFAAAYAAAAApAA
+ABwAAAACjgAAJAAAAAIHAAAoAAAAAgUAACwAAAACkAAAMAAAAAKOAAA4AAAAAgcAADwAAAACBQAA
+QAAAAAKQAABEAAAAAo4AAEwAAAACBwAAUAAAAAIFAABUAAAAApAAAFgAAAACjgAAYAAAAAIHAABk
+AAAAAgUAAGgAAAACkAAAbAAAAAKOAAB0AAAAAgcAAHgAAAACBQAAfAAAAAKQAACAAAAAAo4AAIgA
+AAACBwAAjAAAAAIFAACQAAAAApAAAJQAAAACjgAAnAAAAAIHAACgAAAAAgUAAKQAAAACkAAAqAAA
+AAKOAACwAAAAAgcAALQAAAACBQAAuAAAAAKQAAC8AAAAAo4AAMQAAAACBwAAyAAAAAIFAADMAAAA
+ApAAANAAAAACjgAA2AAAAAIHAADcAAAAAgUAAOAAAAACkAAA5AAAAAKeAADsAAAAAgcAAPAAAAAC
+BQAA9AAAAAKQAAD4AAAAAp4AAAABAAACBgAABAEAAAIFAAAIAQAAApAAAAwBAAACngAAFAEAAAIH
+AAAYAQAAAgUAABwBAAACkAAAIAEAAAKOAAAoAQAAAgYAACwBAAACBQAAMAEAAAKQAAA0AQAAAo4A
+ADwBAAACBgAAQAEAAAIFAABEAQAAApAAAEgBAAACjgAAUAEAAAIGAABUAQAAAgUAAFgBAAACkAAA
+XAEAAAKPAABkAQAAAgcAAGgBAAACBQAAbAEAAAKQAABwAQAAAo4AAHgBAAACBwAACAAAAAIEAAAM
+AAAAAgQAAPQAAAAClgAAAAIAAAKTAAAALnN5bXRhYgAuc3RydGFiAC5zaHN0cnRhYgAubm90ZS5n
+bnUuYnVpbGQtaWQALm5vdGUuTGludXgALnJlbC50ZXh0AC5yZWwuaW5pdC50ZXh0AC5yZWwuZXhp
+dC50ZXh0AC5BUk0uZXh0YWIALnJlbC5BUk0uZXhpZHgALnJvZGF0YS5zdHIxLjEALkFSTS5leHRh
+Yi5pbml0LnRleHQALnJlbC5BUk0uZXhpZHguaW5pdC50ZXh0AC5BUk0uZXh0YWIuZXhpdC50ZXh0
+AC5yZWwuQVJNLmV4aWR4LmV4aXQudGV4dAAucm9kYXRhAC5tb2RpbmZvAC5yZWxfX3BhcmFtAC5y
+ZWwuZGF0YQAucmVsLmdudS5saW5rb25jZS50aGlzX21vZHVsZQAuaW5pdC5wbHQALmJzcwAubm90
+ZS5HTlUtc3RhY2sALmNvbW1lbnQALkFSTS5hdHRyaWJ1dGVzAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAbAAAABwAAAAIAAAAAAAAANAAAACQAAAAAAAAAAAAAAAQAAAAA
+AAAALgAAAAcAAAACAAAAAAAAAFgAAAAYAAAAAAAAAAAAAAAEAAAAAAAAAD4AAAABAAAABgAAAAAA
+AABwAAAAjAQAAAAAAAAAAAAABAAAAAAAAAA6AAAACQAAAEAAAAAAAAAAyCUAAMgAAAAhAAAAAwAA
+AAQAAAAIAAAAlQAAAAEAAAAGAAAAAAAAAPwEAACUAgAAAAAAAAAAAAAEAAAAAAAAAEQAAAAJAAAA
+QAAAAAAAAACQJgAAUAEAACEAAAAFAAAABAAAAAgAAADDAAAAAQAAAAYAAAAAAAAAkAcAAGgAAAAA
+AAAAAAAAAAQAAAAAAAAAUwAAAAkAAABAAAAAAAAAAOAnAABQAAAAIQAAAAcAAAAEAAAACAAAADEB
+AAABAAAABgAAAGgAAAD4BwAAAQAAAAAAAAAAAAAAAQAAAAAAAABiAAAAAQAAAAIAAAAAAAAA+QcA
+AAAAAAAAAAAAAAAAAAEAAAAAAAAAcQAAAAEAAHCCAAAAAAAAAPwHAAA4AAAAAwAAAAAAAAAEAAAA
+AAAAAG0AAAAJAAAAQAAAAAAAAAAwKAAAQAAAACEAAAALAAAABAAAAAgAAAB8AAAAAQAAADIAAAAA
+AAAANAgAAKsCAAAAAAAAAAAAAAEAAAABAAAAiwAAAAEAAAACAAAAAAAAAN8KAAAAAAAAAAAAAAAA
+AAABAAAAAAAAAKQAAAABAABwggAAAAAAAADgCgAACAAAAAUAAAAAAAAABAAAAAAAAACgAAAACQAA
+AEAAAAAAAAAAcCgAABAAAAAhAAAADwAAAAQAAAAIAAAAuQAAAAEAAAACAAAAAAAAAOgKAAAAAAAA
+AAAAAAAAAAABAAAAAAAAANIAAAABAABwggAAAAAAAADoCgAACAAAAAcAAAAAAAAABAAAAAAAAADO
+AAAACQAAAEAAAAAAAAAAgCgAABAAAAAhAAAAEgAAAAQAAAAIAAAA5wAAAAEAAAACAAAAAAAAAPAK
+AACfAAAAAAAAAAAAAAABAAAAAAAAAO8AAAABAAAAAgAAAAAAAACPCwAAcwQAAAAAAAAAAAAAAQAA
+AAAAAAD8AAAAAQAAAAIAAAAAAAAABBAAAHwBAAAAAAAAAAAAAAQAAAAAAAAA+AAAAAkAAABAAAAA
+AAAAAJAoAABgAgAAIQAAABYAAAAEAAAACAAAAAgBAAABAAAAAwAAAAAAAACAEQAAHQAAAAAAAAAA
+AAAABAAAAAAAAAAEAQAACQAAAEAAAAAAAAAA8CoAABAAAAAhAAAAGAAAAAQAAAAIAAAAEgEAAAEA
+AAADAAAAAAAAAKARAABAAgAAAAAAAAAAAAAEAAAAAAAAAA4BAAAJAAAAQAAAAAAAAAAAKwAAEAAA
+ACEAAAAaAAAABAAAAAgAAAAsAQAAAQAAAAIAAABAAgAA4BMAAAEAAAAAAAAAAAAAAAEAAAAAAAAA
+NgEAAAgAAAADAAAAAAAAAOQTAABAAAAAAAAAAAAAAAAEAAAAAAAAADsBAAABAAAAAAAAAAAAAADk
+EwAAAAAAAAAAAAAAAAAAAQAAAAAAAABLAQAAAQAAADAAAAAAAAAA5BMAAEAAAAAAAAAAAAAAAAEA
+AAABAAAAVAEAAAMAAHAAAAAAAAAAACQUAAAvAAAAAAAAAAAAAAABAAAAAAAAAAEAAAACAAAAAAAA
+AAAAAABUFAAA8AkAACIAAACNAAAABAAAABAAAAAJAAAAAwAAAAAAAAAAAAAARB4AAIIHAAAAAAAA
+AAAAAAEAAAAAAAAAEQAAAAMAAAAAAAAAAAAAABArAABkAQAAAAAAAAAAAAABAAAAAAAAAA==
+AOD_PAYLOAD_EOF
+}
+
+payload_upload_r7() { cat <<'AOD_PAYLOAD_EOF'
+f0VMRgEBAQAAAAAAAAAAAAEAKAABAAAAAAAAAAAAAAB0LAAAAAAABTQAAAAAACgAJAAjAAQAAAAU
+AAAAAwAAAEdOVQAGCbygoKEA2VnhS9eBnHr4tlOBNgYAAAABAAAAAAEAAExpbnV4AAAAAAAAAHQA
+n+V0MJ/lABCQ5QAgk+WCM6DhgiOB4AEqguI8IILiACCS5QQggOVBLYPiNCCC4gIggeAAIJLlCCCA
+5QEqg+IcIILiAiCB4AAgkuUMIIDlASqD4gwgguICIIHgACCS5QE6g+IQIIDlEDCD4gMQgeAAMJHl
+FDCA5R7/L+EAAAAAAAAAADggn+UQMJLlAzAD4gEAU+MIAAAaFACS5c8EwOP/CMDj/wzA44AAwOMO
+AEDiEA9v4aACoOEe/y/hAACg4x7/L+EAAAAAUBCf5VAwn+UEIJHlBDCT5QMAUuENAAAaCDCR5QAA
+U+MKAAAaEEAt6eP//+sAAFDjEIC9CAwwkeUYIJHl/zgD4gIIU+EBAKADAACgExCAvegAAKDjHv8v
+4QAAAAAAAAAAzDCf5QTgLeXIIJ/lGACT5QAAUOMSAAAKHBCT5QDIoOH/6AHiAAhe4Q0AAAoA4JLl
+/xjB4wwQgeEcAAHjAMCT5Y7jgOAOwIzgABCM5U7wf/UAEJLlgQOA4AAQk+UAEIHgABCR5QBQkug8
+EAHjAACT5YzDgeAMAIDgAOCA5U7wf/UA4JLlAACT5Y4TgeCOw6DhARCA4AAQkeV0EAHjAcCM4AwA
+gOAAwKDjAMCA5U7wf/UAIJLlghOB4AAgk+UBIILgACCS5SAgk+UBIILiICCD5QTwneQAAAAAAAAA
+ACghn+V0AAHjMEAt6SAxn+UAEJLlgQOA4AAQk+UAEIHgGACT5QAAUOMzAAAKAACR5QAAUOMwAAAK
+ABCS5TwAAeOBA4DgABCT5QAQgeAAEJHlBACS5QEAUOEMAAAaAMCS5TwQAeMAAJPlKOCT5YzDgeAM
+AIDgAOCA5U7wf/UAAJLlgBOB4AAAk+UBEIDgABCR5RgQk+UAAFHjMIC9CBzgk+UBWKDh/+gO4gEI
+XuEwgL0IABCS5RwAAeMAwJPlgROA4AHAjOAAEJzl/0gB4gQAVeEwgL0Y/xjB4w4QgeEAEIzlTvB/
+9QAgkuUAMJPlggOA4AAwg+AAMJPlMIC96CQAk+UAAIHlTvB/9QAQkuV0AAHjgQOA4AAQk+UAEIHg
+ABCR5RgQk+UAAFHjy///CsH//+oAAAAAAAAAAAAAn+X+///qCAAAAHBALekcQZ/lHGGf5f7//+sA
+AFDjAQAACgAAoONwgL3o+g+g4/7//+v+///rAABQ4/X//xosMNTlAABT4/L//xotMNTlAABT4+//
+/xoGAKDh/v//6xf//+sYMJTlAABT4woAAApF///rAABQ4wcAABqR///rD///67AAn+UBMKDjLDDE
+5f7//+vZ///r3v//6pxQn+UYMJXlAABT4xMAAAouINTlAABS4xAAABqEIJ/lZBCg45EDA+AAIJLl
+AjBD4DAglOUCAHPhCAAAWnr//+v4/v/rATCg4xgQleUsMMTlVACf5dQgxOH+///r5f//6hww1eUA
+AFPj4v//CgQw1OUXAFPj3///GjT//+vp/v/rNBCU5SQAn+UBEIHiNBCE5f7//+vX///qAAAAAAgA
+AAAAAAAAAAAAAAAAAAA1AAAAhQAAADdALelQQp/lUFKf5TgAlOUAIJXlAABQ4wQAAApQMOvnAABT
+4wEAABoeAFLjBQAAmgAQoOEoAp/l/v//6xUA4OMM0I3iMIC96AQQleX/AFHjADCgkwEwoIMXAFHj
+ATCDAwAAU+MCAAAK+AGf5f7//+vx///qGDCU5QAAU+MPAAAK/gBT4wgAUpMBIKATACCgA/0HUOMB
+IIITBABR4wEgghMAAFLj5P//GhgwleUAAFPj4f//Ci4w1OUAAFPj3v//GgIaoOP+///rAABQ4wAA
+hOULAOAD2f//CowBn+X+///r/v//6wgwlOUMEJTlBCCU5RAAlOUkMITlHBCE5SgghOUEAI3lABCN
+5WABn+UAEJXl/v//6y0w1OUAAFPjBAAACv7//+tIAZ/l/v//6wAAoOPC///qKDDU5RcAU+MEAAAa
+JDCU5Swhn+VTMPDnAgBT4QkAAAr+///rAACU5f7//+skMJTlKCCU5QAQleUIAZ/l/v//6xIA4OOw
+///qGDCU5QAAU+MKAAAK/v//6wAAUOMHAAAaECCU5RQQlOXcAJ/l/v//6/7//+sAAJTl/v//6+//
+/+r+///r/v//6xgwlOUAAFPjCAAACv7//+sAAFDjBQAAGv7//+v+///rAACU5f7//+sEAODjlP//
+6v7//+sYMJXlBgCU6YQAn+X+///rgDCf5YAAn+UAIODjABCg4wAwk+UwMITlcDCf5f7//+sAUKDh
+AQpw4wgAAJo8AITlNACf5f7//+v+///r/v//6wAAlOX+///rPACU5Xv//+r+///rPFCE5bP//+oA
+AAAAAAAAAMMAAADtAAAACAAAAA0BAABOAQAAHwABAHUBAADCAQAA/gEAAAAAAAAAAAAATQIAABBA
+LelQQJ/lPACU5QAAUOMAAAAK/v//6y0w1OUAAFPjCgAAGiww1OUAAFPjBwAAGigAn+X+///r/v//
+6/7//+v+///rGACf5QYAlOn+///rAACU5RBAvej+///qAAAAAAgAAABYAgAAAAAAAAAAAACwsLCA
+hAAAALCwsIDIAAAAsLCogCgBAACwAISABAIAALCwqYA8AwAAsLCwgEgDAACwsKqAATRhb2RfaXBh
+c2VxOiBlbmRwb2ludCBjaGFuZ2VkLCBlbmRpbmcgdXBsaW5rIHRyaWFsCgABNGFvZF9pcGFzZXE6
+IGRlYWQtbWFuIGV4cGlyZWQgKG5vIGNvbmZpcm0gaW4gJXVzKTogcmVzdG9yZWQgc2VxPTB4JXgg
+dWNwPTB4JXgKAAE2YW9kX2lwYXNlcTogcGlwZSByZS1wcm9ncmFtbWVkIGJ5IGRyaXZlcjsgcmUt
+YXBwbGllZCAoIyV1KQoAATNhb2RfaXBhc2VxOiBiYWQgaXBhX3JlZ19wYT0lbHggLyBlcD0ldQoA
+ATNhb2RfaXBhc2VxOiBiYWQgbmV3X3NlcSAweCV4CgABNmFvZF9pcGFzZXE6IGVwJXUgc2VxPTB4
+JXggdWNwX2NmZz0weCV4IGhkcl9tZXRhPTB4JXggbmF0PTB4JXgKAAE2YW9kX2lwYXNlcTogZHJ5
+cnVuLCBub3RoaW5nIHdyaXR0ZW4KAAEzYW9kX2lwYXNlcTogZXAldSBpcyBub3QgaW4gdGhlIEVv
+R1JFIHN0YXRlIChzZXEgMHgleCwgdWNwIDB4JXgpOyByZWZ1c2luZwoAATNhb2RfaXBhc2VxOiBl
+eHBlY3RlZCB1bnRhZ2dlZCBzb3VyY2UgTkFUIChoZHI9JXggbmF0PSV4KQoAATZhb2RfaXBhc2Vx
+OiBpbnN0YWxsZWQgc2VxPTB4JXggdWNwX2NmZz0weCV4IChkZWFkLW1hbiAldXMgdW5sZXNzIGNv
+bmZpcm09WSkKAGFvZF9pcGFzZXEAATZhb2RfaXBhc2VxOiB1bmxvYWRlZCwgcmVzdG9yZWQgc2Vx
+PTB4JXggdWNwX2NmZz0weCV4CgBBT0RfSVBBU0VRAC93L2FvZF9pcGFzZXEuYwAAAAAAALCpAoAA
+AAAAsLCogHJldmVydGVkAHJlYXNzZXJ0cwBhcHBsaWVkAGN1cl9uYXQAY3VyX21ldGEAY3VyX3Vj
+cABjdXJfc2VxAG9yaWdfdWNwAG9yaWdfc2VxAGN1cl9oZHIAb3JpZ19tZXRhAGRyeXJ1bgByZWFz
+c2VydABjb25maXJtAGRlYWRtYW5fcwBuZXdfc2VxAGVwAGlwYV9yZWdfcGEAbXV4X2lkAGRlc2Ny
+aXB0aW9uPUFPRDMxMU5LOiBub3JtYWwgSVBBIHVwbGluayBzZXF1ZW5jZXIgb24gdGhlIFJUSyBl
+dGggcHJvZHVjZXIgKHVuZG8gRW9HUkUgVUNQKQBsaWNlbnNlPUdQTABwYXJtdHlwZT1yZXZlcnRl
+ZDpib29sAHBhcm10eXBlPXJlYXNzZXJ0czp1aW50AHBhcm10eXBlPWFwcGxpZWQ6dWludABwYXJt
+dHlwZT1jdXJfbmF0OnVpbnQAcGFybXR5cGU9Y3VyX21ldGE6dWludABwYXJtdHlwZT1jdXJfdWNw
+OnVpbnQAcGFybXR5cGU9Y3VyX3NlcTp1aW50AHBhcm10eXBlPW9yaWdfdWNwOnVpbnQAcGFybXR5
+cGU9b3JpZ19zZXE6dWludABwYXJtdHlwZT1jdXJfaGRyOnVpbnQAcGFybXR5cGU9b3JpZ19tZXRh
+OnVpbnQAcGFybT1kcnlydW46WSA9IG9ubHkgcmVhZCBhbmQgcmVwb3J0LCBuZXZlciB3cml0ZQBw
+YXJtdHlwZT1kcnlydW46Ym9vbABwYXJtPXJlYXNzZXJ0OlkgPSByZS1hcHBseSBpZiB0aGUgSVBB
+IGRyaXZlciByZS1wcm9ncmFtcyB0aGUgcGlwZQBwYXJtdHlwZT1yZWFzc2VydDpib29sAHBhcm09
+Y29uZmlybTpZID0ga2VlcCB0aGUgY2hhbmdlIChjYW5jZWxzIHRoZSBkZWFkLW1hbikAcGFybXR5
+cGU9Y29uZmlybTpib29sAHBhcm09ZGVhZG1hbl9zOkF1dG8tcmVzdG9yZSBhZnRlciB0aGlzIG1h
+bnkgc2Vjb25kcyB1bmxlc3MgY29uZmlybT1ZICgwID0gb2ZmKQBwYXJtdHlwZT1kZWFkbWFuX3M6
+dWludABwYXJtPW5ld19zZXE6U2VxdWVuY2VyIHRvIGluc3RhbGwgKGRlZmF1bHQgMHg0ID0gMk5E
+X1BLVF9QUk9DRVNTX1BBU1NfTk9fREVDX1VDUCkAcGFybXR5cGU9bmV3X3NlcTp1aW50AHBhcm09
+ZXA6SVBBIGVuZHBvaW50IG9mIFJUS19FVEhFUk5FVF9QUk9EIChkZWZhdWx0IDgpAHBhcm10eXBl
+PWVwOnVpbnQAcGFybT1pcGFfcmVnX3BhOlBoeXNpY2FsIElQQV9DRkcgYmFzZSA9IGlwYS1iYXNl
+ICsgcWNvbSxpcGEtY2ZnLW9mZnNldCAocmVxdWlyZWQpAHBhcm10eXBlPWlwYV9yZWdfcGE6dWxv
+bmcAcGFybT1tdXhfaWQ6UjEgdW50YWdnZWQgUEROIG11eCwgMS4uMjU0ICgwID0gbGVnYWN5IHNl
+cXVlbmNlciBvbmx5KQBwYXJtdHlwZT1tdXhfaWQ6dWludABkZXBlbmRzPQBuYW1lPWFvZF9pcGFz
+ZXEAdmVybWFnaWM9NS40LjI4OSBwcmVlbXB0IG1vZF91bmxvYWQgQVJNdjcgcDJ2OCAAAAAAAAAA
+AAAAAAAAAAAkAf8ALAAAAAkAAAAAAAAAAAAAACQB/wA0AAAAEwAAAAAAAAAAAAAAJAH/ACAAAAAb
+AAAAAAAAAAAAAAAkAf8AEAAAACMAAAAAAAAAAAAAACQB/wAMAAAALAAAAAAAAAAAAAAAJAH/AAgA
+AAA0AAAAAAAAAAAAAAAkAf8ABAAAADwAAAAAAAAAAAAAACQB/wAkAAAARQAAAAAAAAAAAAAAJAH/
+ACgAAABOAAAAAAAAAAAAAAAkAf8AFAAAAFYAAAAAAAAAAAAAACQB/wAcAAAAYAAAAAAAAAAAAAAA
+JAH/AC0AAABnAAAAAAAAAAAAAACkAf8AHAAAAHAAAAAAAAAAAAAAAKQB/wAuAAAAeAAAAAAAAAAA
+AAAAJAH/ABgAAACCAAAAAAAAAAAAAAAkAf8ABAAAAIoAAAAAAAAAAAAAACQB/wAAAAAAjQAAAAAA
+AAAAAAAAJAH/ADgAAACYAAAAAAAAAAAAAAAkAf8AGAAAAAgAAAAEAAAAkAIAAJsCAAB4AAAAAQAA
+ACwBAAABAAAAAAAAAAAAAAAAAAAAYW9kX2lwYXNlcQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAABHQ0M6IChEZWJpYW4gMTIuMi4wLTE0KSAxMi4yLjAAAEdDQzog
+KERlYmlhbiAxMi4yLjAtMTQpIDEyLjIuMABBLgAAAGFlYWJpAAEkAAAABTctQQAGCgdBCAEJAhIC
+FAEVARcDGAEZARoCHgQiAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwADAAAAAAAAAAAA
+AAAAAAMABQAAAAAAAAAAAAAAAAADAAcAAAAAAAAAAAAAAAAAAwANAAAAAAAAAAAAAAAAAAMAFAAA
+AAAAAAAAAAAAAAADABgAAAAAAAAAAAAAAAAAAwAdAAEAAAAAAAAAAAAAAAAAGgAEAAAAKgQAAAkA
+AAABABUAGgAAADMEAAAQAAAAAQAVAC0AAABDBAAAMAAAAAEAFQABAAAAAAAAAAAAAAAAAAIARAAA
+AAAAAAAYAAAAAQACAEwAAAAAAAAAAAAAAAAAAwBPAAAAAAAAAIQAAAACAAMAAQAAAHwAAAAAAAAA
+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
+AQAWAAAGAAAEAQAAFAAAAAEAFgAQBgAAGAEAABQAAAABABYAIgYAACwBAAAUAAAAAQAWADIGAABA
+AQAAFAAAAAEAFgA9BgAAVAEAABQAAAABABYAUAYAAGgBAAAUAAAAAQAWAAEAAAAAAAAAAAAAAAAA
+DQABAAAAAAAAAAAAAAAAABQAAQAAAAAAAAAAAAAAAAAVAAEAAAAqBAAAAAAAAAAAFQBfBgAAAAAA
+AAAAAAAQAAAAewYAAAAAAAAAAAAAEAAAAIoGAAAAAAAAAAAAABAAAACaBgAAAAAAAEACAAARABoA
+qAYAAAAAAAAAAAAAEAAAAL8GAAAAAAAAAAAAABAAAADHBgAAAAAAAGgAAAASAAcA1gYAAAAAAAAA
+AAAAEAAAAOoGAAAAAAAAAAAAABAAAAD/BgAAAAAAAJQCAAASAAUACwcAAAAAAAAAAAAAEAAAABsH
+AAAAAAAAAAAAABAAAAAjBwAAAAAAAAAAAAAQAAAAMAcAAAAAAAAAAAAAEAAAADcHAAAAAAAAAAAA
+ABAAAABUBwAAAAAAAAAAAAAQAAAAXAcAAAAAAAAAAAAAEAAAAHMHAAAAAAAAAAAAABAAAAAAJGQA
+X19VTklRVUVfSURfZGVwZW5kczI4AF9fVU5JUVVFX0lEX25hbWUyNwBfX1VOSVFVRV9JRF92ZXJt
+YWdpYzI2AF9ub3RlXzYAJGEAc25hcHNob3QAdW50YWdnZWRfc25hdAB1cGxpbmtfYWN0aXZlAGlu
+c3RhbGwAcmVzdG9yZQBjbGtfb2ZmAGFvZF9pcGFzZXFfZm4AYW9kX2lwYXNlcV9pbml0AGFvZF9p
+cGFzZXFfZXhpdABfX3BhcmFtX3N0cl9yZXZlcnRlZABfX3BhcmFtX3N0cl9yZWFzc2VydHMAX19w
+YXJhbV9zdHJfYXBwbGllZABfX3BhcmFtX3N0cl9jdXJfbmF0AF9fcGFyYW1fc3RyX2N1cl9tZXRh
+AF9fcGFyYW1fc3RyX2N1cl91Y3AAX19wYXJhbV9zdHJfY3VyX3NlcQBfX3BhcmFtX3N0cl9vcmln
+X3VjcABfX3BhcmFtX3N0cl9vcmlnX3NlcQBfX3BhcmFtX3N0cl9jdXJfaGRyAF9fcGFyYW1fc3Ry
+X29yaWdfbWV0YQBfX3BhcmFtX3N0cl9kcnlydW4AX19wYXJhbV9zdHJfcmVhc3NlcnQAX19wYXJh
+bV9zdHJfY29uZmlybQBfX3BhcmFtX3N0cl9kZWFkbWFuX3MAX19wYXJhbV9zdHJfbmV3X3NlcQBf
+X3BhcmFtX3N0cl9lcABfX3BhcmFtX3N0cl9pcGFfcmVnX3BhAF9fcGFyYW1fc3RyX211eF9pZABj
+bG9nAHJlZ3MAdF9zdGFydAB0YXNrAF9fVU5JUVVFX0lEX2Rlc2NyaXB0aW9uNjcAX19VTklRVUVf
+SURfbGljZW5zZTY2AF9fVU5JUVVFX0lEX3JldmVydGVkdHlwZTY1AF9fVU5JUVVFX0lEX3JlYXNz
+ZXJ0c3R5cGU2NABfX1VOSVFVRV9JRF9hcHBsaWVkdHlwZTYzAF9fVU5JUVVFX0lEX2N1cl9uYXR0
+eXBlNjIAX19VTklRVUVfSURfY3VyX21ldGF0eXBlNjEAX19VTklRVUVfSURfY3VyX3VjcHR5cGU2
+MABfX1VOSVFVRV9JRF9jdXJfc2VxdHlwZTU5AF9fVU5JUVVFX0lEX29yaWdfdWNwdHlwZTU4AF9f
+VU5JUVVFX0lEX29yaWdfc2VxdHlwZTU3AF9fVU5JUVVFX0lEX2N1cl9oZHJ0eXBlNTYAX19VTklR
+VUVfSURfb3JpZ19tZXRhdHlwZTU1AF9fVU5JUVVFX0lEX2RyeXJ1bjU0AF9fVU5JUVVFX0lEX2Ry
+eXJ1bnR5cGU1MwBfX1VOSVFVRV9JRF9yZWFzc2VydDUyAF9fVU5JUVVFX0lEX3JlYXNzZXJ0dHlw
+ZTUxAF9fVU5JUVVFX0lEX2NvbmZpcm01MABfX1VOSVFVRV9JRF9jb25maXJtdHlwZTQ5AF9fVU5J
+UVVFX0lEX2RlYWRtYW5fczQ4AF9fVU5JUVVFX0lEX2RlYWRtYW5fc3R5cGU0NwBfX1VOSVFVRV9J
+RF9uZXdfc2VxNDYAX19VTklRVUVfSURfbmV3X3NlcXR5cGU0NQBfX1VOSVFVRV9JRF9lcDQ0AF9f
+VU5JUVVFX0lEX2VwdHlwZTQzAF9fVU5JUVVFX0lEX2lwYV9yZWdfcGE0MgBfX1VOSVFVRV9JRF9p
+cGFfcmVnX3BhdHlwZTQxAF9fVU5JUVVFX0lEX211eF9pZDQwAF9fVU5JUVVFX0lEX211eF9pZHR5
+cGUzOQBfX3BhcmFtX3JldmVydGVkAF9fcGFyYW1fcmVhc3NlcnRzAF9fcGFyYW1fYXBwbGllZABf
+X3BhcmFtX2N1cl9uYXQAX19wYXJhbV9jdXJfbWV0YQBfX3BhcmFtX2N1cl91Y3AAX19wYXJhbV9j
+dXJfc2VxAF9fcGFyYW1fb3JpZ191Y3AAX19wYXJhbV9vcmlnX3NlcQBfX3BhcmFtX2N1cl9oZHIA
+X19wYXJhbV9vcmlnX21ldGEAX19wYXJhbV9kcnlydW4AX19wYXJhbV9yZWFzc2VydABfX3BhcmFt
+X2NvbmZpcm0AX19wYXJhbV9kZWFkbWFuX3MAX19wYXJhbV9uZXdfc2VxAF9fcGFyYW1fZXAAX19w
+YXJhbV9pcGFfcmVnX3BhAF9fcGFyYW1fbXV4X2lkAGlwYTNfaW5jX2NsaWVudF9lbmFibGVfY2xr
+cwBwYXJhbV9vcHNfdWludABwYXJhbV9vcHNfdWxvbmcAX190aGlzX21vZHVsZQBfX2FlYWJpX3Vu
+d2luZF9jcHBfcHIwAGlvdW5tYXAAY2xlYW51cF9tb2R1bGUAa3RocmVhZF9zaG91bGRfc3RvcABt
+c2xlZXBfaW50ZXJydXB0aWJsZQBpbml0X21vZHVsZQB3YWtlX3VwX3Byb2Nlc3MAaW9yZW1hcABr
+dGhyZWFkX3N0b3AAcHJpbnRrAGlwYTNfZGVjX2NsaWVudF9kaXNhYmxlX2Nsa3MAamlmZmllcwBr
+dGhyZWFkX2NyZWF0ZV9vbl9ub2RlAHBhcmFtX29wc19ib29sAAAAfAAAAAIHAACAAAAAAgYAAMQA
+AAACBwAAIAEAAAIHAAAkAQAAAgYAAPwBAAACBwAAAAIAAAIGAAA0AwAAAgYAADgDAAACBwAAQAMA
+AB2bAABEAwAAAgYAAFQDAAAclAAAbAMAAByVAABwAwAAHJQAAJgDAAAcjQAAzAMAAByaAAAwBAAA
+HJoAAGgEAAAcmgAAcAQAAAIHAAB0BAAAAgYAAHgEAAACBAAAfAQAAAIGAACABAAAApwAAIQEAAAC
+BAAAiAQAAAIEAAA4AAAAHJoAAGwAAAAcmgAAxAAAAByYAADcAAAAHI0AAOAAAAAcDwAAEAEAABya
+AAAgAQAAHB8AACgBAAAcmgAAVAEAABwfAABcAQAAHJIAAHABAAAcmgAAiAEAABwTAACgAQAAHJoA
+AKQBAAAcHwAArAEAABySAAC0AQAAHBkAALgBAAAcDwAAyAEAABwWAADUAQAAHBwAANgBAAAcHwAA
+4AEAABySAADsAQAAHB8AAPwBAAAcmgAAHAIAABydAAA0AgAAHI0AADgCAAAcHAAAPAIAABwfAABE
+AgAAHJIAAFACAAAclwAAXAIAAAIHAABgAgAAAgYAAGQCAAACBAAAaAIAAAIEAABsAgAAAgYAAHAC
+AAACBAAAdAIAAAIEAAB8AgAAAgQAAIACAAACBAAAhAIAAAIEAACIAgAAApwAAIwCAAACIgAAkAIA
+AAIEAAAUAAAAHJkAADQAAAAcjQAAOAAAABwcAAA8AAAAHA8AAEAAAAAcHwAATAAAAByaAABYAAAA
+HZIAAFwAAAACBwAAYAAAAAIGAABkAAAAAgQAAAAAAAAqAQAAAAAAAACRAAAIAAAAKgEAABAAAAAq
+AQAAGAAAACoBAAAgAAAAKgEAACgAAAAqAQAAMAAAACoBAAAAAAAAKgIAAAAAAAAAkQAAAAAAACoD
+AAAAAAAAAJEAAAAAAAACBQAABAAAAAKQAAAIAAAAAp4AABAAAAACBwAAFAAAAAIFAAAYAAAAApAA
+ABwAAAACjgAAJAAAAAIHAAAoAAAAAgUAACwAAAACkAAAMAAAAAKOAAA4AAAAAgcAADwAAAACBQAA
+QAAAAAKQAABEAAAAAo4AAEwAAAACBwAAUAAAAAIFAABUAAAAApAAAFgAAAACjgAAYAAAAAIHAABk
+AAAAAgUAAGgAAAACkAAAbAAAAAKOAAB0AAAAAgcAAHgAAAACBQAAfAAAAAKQAACAAAAAAo4AAIgA
+AAACBwAAjAAAAAIFAACQAAAAApAAAJQAAAACjgAAnAAAAAIHAACgAAAAAgUAAKQAAAACkAAAqAAA
+AAKOAACwAAAAAgcAALQAAAACBQAAuAAAAAKQAAC8AAAAAo4AAMQAAAACBwAAyAAAAAIFAADMAAAA
+ApAAANAAAAACjgAA2AAAAAIHAADcAAAAAgUAAOAAAAACkAAA5AAAAAKeAADsAAAAAgcAAPAAAAAC
+BQAA9AAAAAKQAAD4AAAAAp4AAAABAAACBgAABAEAAAIFAAAIAQAAApAAAAwBAAACngAAFAEAAAIH
+AAAYAQAAAgUAABwBAAACkAAAIAEAAAKOAAAoAQAAAgYAACwBAAACBQAAMAEAAAKQAAA0AQAAAo4A
+ADwBAAACBgAAQAEAAAIFAABEAQAAApAAAEgBAAACjgAAUAEAAAIGAABUAQAAAgUAAFgBAAACkAAA
+XAEAAAKPAABkAQAAAgcAAGgBAAACBQAAbAEAAAKQAABwAQAAAo4AAHgBAAACBwAACAAAAAIEAAAM
+AAAAAgQAAPQAAAAClgAAAAIAAAKTAAAALnN5bXRhYgAuc3RydGFiAC5zaHN0cnRhYgAubm90ZS5n
+bnUuYnVpbGQtaWQALm5vdGUuTGludXgALnJlbC50ZXh0AC5yZWwuaW5pdC50ZXh0AC5yZWwuZXhp
+dC50ZXh0AC5BUk0uZXh0YWIALnJlbC5BUk0uZXhpZHgALnJvZGF0YS5zdHIxLjEALkFSTS5leHRh
+Yi5pbml0LnRleHQALnJlbC5BUk0uZXhpZHguaW5pdC50ZXh0AC5BUk0uZXh0YWIuZXhpdC50ZXh0
+AC5yZWwuQVJNLmV4aWR4LmV4aXQudGV4dAAucm9kYXRhAC5tb2RpbmZvAC5yZWxfX3BhcmFtAC5y
+ZWwuZGF0YQAucmVsLmdudS5saW5rb25jZS50aGlzX21vZHVsZQAuaW5pdC5wbHQALmJzcwAubm90
+ZS5HTlUtc3RhY2sALmNvbW1lbnQALkFSTS5hdHRyaWJ1dGVzAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAbAAAABwAAAAIAAAAAAAAANAAAACQAAAAAAAAAAAAAAAQAAAAA
+AAAALgAAAAcAAAACAAAAAAAAAFgAAAAYAAAAAAAAAAAAAAAEAAAAAAAAAD4AAAABAAAABgAAAAAA
+AABwAAAAjAQAAAAAAAAAAAAABAAAAAAAAAA6AAAACQAAAEAAAAAAAAAAyCUAAMgAAAAhAAAAAwAA
+AAQAAAAIAAAAlQAAAAEAAAAGAAAAAAAAAPwEAACUAgAAAAAAAAAAAAAEAAAAAAAAAEQAAAAJAAAA
+QAAAAAAAAACQJgAAUAEAACEAAAAFAAAABAAAAAgAAADDAAAAAQAAAAYAAAAAAAAAkAcAAGgAAAAA
+AAAAAAAAAAQAAAAAAAAAUwAAAAkAAABAAAAAAAAAAOAnAABQAAAAIQAAAAcAAAAEAAAACAAAADEB
+AAABAAAABgAAAGgAAAD4BwAAAQAAAAAAAAAAAAAAAQAAAAAAAABiAAAAAQAAAAIAAAAAAAAA+QcA
+AAAAAAAAAAAAAAAAAAEAAAAAAAAAcQAAAAEAAHCCAAAAAAAAAPwHAAA4AAAAAwAAAAAAAAAEAAAA
+AAAAAG0AAAAJAAAAQAAAAAAAAAAwKAAAQAAAACEAAAALAAAABAAAAAgAAAB8AAAAAQAAADIAAAAA
+AAAANAgAAKsCAAAAAAAAAAAAAAEAAAABAAAAiwAAAAEAAAACAAAAAAAAAN8KAAAAAAAAAAAAAAAA
+AAABAAAAAAAAAKQAAAABAABwggAAAAAAAADgCgAACAAAAAUAAAAAAAAABAAAAAAAAACgAAAACQAA
+AEAAAAAAAAAAcCgAABAAAAAhAAAADwAAAAQAAAAIAAAAuQAAAAEAAAACAAAAAAAAAOgKAAAAAAAA
+AAAAAAAAAAABAAAAAAAAANIAAAABAABwggAAAAAAAADoCgAACAAAAAcAAAAAAAAABAAAAAAAAADO
+AAAACQAAAEAAAAAAAAAAgCgAABAAAAAhAAAAEgAAAAQAAAAIAAAA5wAAAAEAAAACAAAAAAAAAPAK
+AACfAAAAAAAAAAAAAAABAAAAAAAAAO8AAAABAAAAAgAAAAAAAACPCwAAcwQAAAAAAAAAAAAAAQAA
+AAAAAAD8AAAAAQAAAAIAAAAAAAAABBAAAHwBAAAAAAAAAAAAAAQAAAAAAAAA+AAAAAkAAABAAAAA
+AAAAAJAoAABgAgAAIQAAABYAAAAEAAAACAAAAAgBAAABAAAAAwAAAAAAAACAEQAAHQAAAAAAAAAA
+AAAABAAAAAAAAAAEAQAACQAAAEAAAAAAAAAA8CoAABAAAAAhAAAAGAAAAAQAAAAIAAAAEgEAAAEA
+AAADAAAAAAAAAKARAABAAgAAAAAAAAAAAAAEAAAAAAAAAA4BAAAJAAAAQAAAAAAAAAAAKwAAEAAA
+ACEAAAAaAAAABAAAAAgAAAAsAQAAAQAAAAIAAABAAgAA4BMAAAEAAAAAAAAAAAAAAAEAAAAAAAAA
+NgEAAAgAAAADAAAAAAAAAOQTAABAAAAAAAAAAAAAAAAEAAAAAAAAADsBAAABAAAAAAAAAAAAAADk
+EwAAAAAAAAAAAAAAAAAAAQAAAAAAAABLAQAAAQAAADAAAAAAAAAA5BMAAEAAAAAAAAAAAAAAAAEA
+AAABAAAAVAEAAAMAAHAAAAAAAAAAACQUAAAvAAAAAAAAAAAAAAABAAAAAAAAAAEAAAACAAAAAAAA
+AAAAAABUFAAA8AkAACIAAACNAAAABAAAABAAAAAJAAAAAwAAAAAAAAAAAAAARB4AAIIHAAAAAAAA
+AAAAAAEAAAAAAAAAEQAAAAMAAAAAAAAAAAAAABArAABkAQAAAAAAAAAAAAABAAAAAAAAAA==
 AOD_PAYLOAD_EOF
 }
 
@@ -6684,7 +7507,10 @@ AOD_PAYLOAD_EOF
 }
 
 SUM_UPLOAD_R1=28a9211ced4f54b12f0ebdfad71b2634508c3acea45072df809a78887971f77a
-SUM_OFFLOAD=41e1c154ee5b42177aa5f932b751f4d7b7f76286d03102ec1275ead921170aa9
+SUM_UPLOAD_R3=9c675d4f1a0f76a76127deca8eec60165adbd9f387b28d89542795e4968728de
+SUM_UPLOAD_R4=4eb084fbe0b152be2c37c8d877b8254e4f6cb3a8496de9ee634469b4062b52aa
+SUM_UPLOAD_R7=32c5e04b9f287b0b65fdd6f45f41bf63355a554766aa061ada3e1dc7cf7783ba
+SUM_OFFLOAD=5cedce3794e47a3ad03c060b8d034c10054bd34b43c69f345d5d4c11b984cfb6
 SUM_265=6f5eaddca9e2307ccfb763a32f76e531c9ddab6a513fff901408c25d6cbcc9f5
 SUM_268=74e957a373f1cb9d5b14bc555b2a30f1d389dffe7f5cbffbe7fabe9ae4645cee
 SUM_281=046221d72dda3f78007d9951cc442a5ca83e3b78679a903ecbd64c76a600d5c9

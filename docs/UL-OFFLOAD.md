@@ -1,8 +1,14 @@
 # Uplink offload and download headroom
 
-## R1 trial in the unified installer
+## Persistent IPv4 uploads in the unified installer
 
-Use the [LAN test in the README](../README.md#test-r1-uploads) with this checkout's installer. The module passed one live R1 trial. R3 and R4 upload support is still pending. The standalone scripts and R4 binary under `router/` belong to the earlier experiments below.
+Use the [LAN test in the README](../README.md#enable-persistent-uploads) with this checkout's installer. R1, R3, R4 and R7 use the same endpoint checks and separate kernel modules. The download pump is independent: R4 can run without it and R7 never loads it. The standalone scripts and R4 binary under `router/` belong to the earlier experiments below.
+
+The daemon saves the revision and WAN type in `/systemrw/offload/UPLOAD_AUTO` only after the LAN test succeeds. `192.0.0.x` is treated as XLAT, other rmnet IPv4 addresses as native. The saved setting excludes the WAN address, mux and client. An existing legacy R1 enable flag migrates as `r1 xlat`. `upload off` clears the selection; a daemon revert or WAN change unloads the module without forgetting it.
+
+Every 20 seconds the daemon checks whether it can restore the endpoint. It requires automatic startup, healthy downloads, EoGRE down, an admitted untagged client, a single matching NAT PDN and the expected ep 8 rules. It loads with a 120-second timeout, then checks the configuration again on the next five-second pass before confirming. Manual trials always require the LAN helper. Once active, the daemon checks the WAN and endpoint every five seconds and rechecks the PDN, filters and download prerequisites every 20 seconds. The debugfs reads print tables to the kernel log. Watch log volume during soak testing.
+
+**Hardware limitations.** Only the older R1 service has a [documented reboot test](R1-VENDOR-INVESTIGATION.md#client-recovery-trial-on-r1-16-december-2026). R3/R4/R7 have no confirmed upload result here. R4 can lose its modem rules when eth0 leaves `br_gre`; in that case the daemon stays on the CPU. The R7 build uses 5.4.289 sources with a 5.4.281 configuration seed until a vendor config is available. It checks vermagic, `struct module` size and init/exit relocations against a stock module. Those checks cannot guarantee compatibility with every vendor change. Missing or incompatible stock modules block R7 upload activation.
 
 ### Live R1 result (2026-12-15)
 
@@ -25,24 +31,29 @@ The R1 capture has an IPv4 NAT PDN for `192.0.0.2` with source metadata `0x10000
 
 The trial reads the current rmnet address, matches a single IPA NAT PDN, and checks the ep 8 rules. It requires an untagged client with an IPACM route or private NAT entry. On a `192.0.0.x` WAN, it also requires the matching XLAT rule before the generic rules. Missing or ambiguous state leaves the CPU path intact. The trial never re-seats eth0 or rewrites the firmware's IPA configuration.
 
-The R1 module checks the stock sequencer, UCP command, source NAT and 14-byte Ethernet header. It sets only the mux field in the metadata register before switching sequencers. It checks readback and stops on endpoint changes. The daemon checks WAN identity, bridge membership, IPACM and the carrier tap every five seconds. The test compares client delivery with Linux forwarding and WAN TX counters. This measures CPU bypass indirectly. It cannot establish that every flow or protocol is offloaded.
+The module checks the stock sequencer, UCP command, source NAT and 14-byte Ethernet header. It sets only the mux field in the metadata register before switching sequencers. It checks readback and stops on endpoint changes. The test compares client delivery with Linux forwarding and WAN TX counters. This measures CPU bypass indirectly. It cannot establish that every flow or protocol is offloaded.
 
 ### Device test checklist
 
 1. Capture the two transfer rates, both CPU byte deltas, and `sh /systemrw/offload/offload.sh status`. Keep other clients idle. Their uploads count toward the cutoff.
 2. If the helper refuses the trial, record the exact message. For a module refusal, collect `dmesg | grep aod_ipaseq | tail -10`. For missing filters or NAT metadata, check the current data call and IPACM client admission. Avoid forcing filters or confirming by hand.
-3. On success, check fresh TCP connections, DNS, a sustained upload, and downloads. Check the tagged management path too. Run `sh /systemrw/offload/offload.sh upload off` and verify CPU uploads and download offload still work. Repeat across a WAN reconnect before expanding support.
+3. On success, check fresh TCP connections, DNS, a sustained upload, and downloads. Check the tagged management path too. Repeat measurements after a WAN reconnect and reboot. Run `sh /systemrw/offload/offload.sh upload off` and verify CPU uploads and download offload still work after another reboot.
 
 ### Rebuild and run offline checks
 
-The checked-in R1 config comes from the R1 kernel with the vendor signing key path cleared. Use a verified Linux 5.4.265 tarball. The packer replaces only the R1 upload payload and runtime checksum. It leaves the shipped pumps intact.
+Use verified kernel.org tarballs matching the revisions being built. For R7, put the unit's decompressed `/proc/config.gz` at `kmod/r7/config-5.4.289` to replace the fallback seed. The packer updates the named modules and runtime checksum, leaving the shipped pumps and other uploads intact. Omit the revision arguments to refresh only the runtime checksum.
 
 ```sh
 sh kmod/build.sh r1 /path/to/linux-5.4.265.tar.xz
-python3 kmod/pack-r1.py
+sh kmod/build.sh r3 /path/to/linux-5.4.268.tar.xz
+sh kmod/build.sh r4 /path/to/linux-5.4.281.tar.xz
+sh kmod/build.sh r7 /path/to/linux-5.4.289.tar.xz
+python3 kmod/pack-upload.py r1 r3 r4 r7
+sh tests/install.sh
 sh tests/ipaseq.sh
 sh tests/upload.sh
 sh tests/client.sh
+sh tests/r1-recovery.sh
 ```
 
 ## Earlier investigation (2026-12-03 to 2026-12-05)
